@@ -24,4 +24,4 @@ The [dockerfiles/](dockerfiles/) folder contains a Docker Compose setup that spi
 
 See the [dockerfiles README](dockerfiles/README.md) for setup instructions and configuration details.
 
-
+To check the local stack with a fresh app and a 1 ETH test deposit, run the [Nova smoke test](tests/nova/README.md).

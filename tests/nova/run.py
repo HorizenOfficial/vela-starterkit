@@ -1,0 +1,265 @@
+"""Run a Nova deposit against a fresh local Starter Kit and remove it afterward."""
+
+import argparse
+import hashlib
+import io
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tarfile
+from threading import Timer
+
+HERE = Path(__file__).resolve().parent
+KIT = HERE.parents[1] / "dockerfiles"
+SHA256 = {
+    "novaw-linux": "41561bcc0164950aa7eee0e8a7e7dfbfe14cd2af519b58a17ec7ab1d063771b9",
+    "payment_app.wasm": "a29ce8d49ddc25f002f11690033da389e09df6136a399f69d02ca0aa88ad6769",
+    "wallet.conf.template": "13ce773a20f4099e6409f11d54c92495d8e328c8240ea2d8586db1e14e225ed8",
+}
+# Shell variables otherwise override the dev account and Compose settings.
+ENV = {
+    key: os.environ[key]
+    for key in (
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "XDG_RUNTIME_DIR",
+        "ProgramFiles",
+        "ProgramData",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "COMSPEC",
+        "PATHEXT",
+        "DOCKER_CONFIG",
+        "DOCKER_CONTEXT",
+        "DOCKER_HOST",
+    )
+    if key in os.environ
+}
+
+
+def stop_command(proc):
+    # Terminate only this command and its Compose plugin, before running down.
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10)
+        finally:
+            proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def docker(*args, timeout=20, payload=None, step=None):
+    # Keep config (including the dev keys) and service logs out of the test output.
+    step = step or " ".join(args[:2])
+    with subprocess.Popen(
+        ["docker", *args],
+        env=ENV,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=os.name != "nt",
+    ) as proc:
+        # Windows can block writing the tar stream before communicate starts waiting.
+        expired = False
+
+        def on_timeout():
+            nonlocal expired
+            expired = True
+            stop_command(proc)
+
+        timer = Timer(timeout, on_timeout)
+        timer.start()
+        try:
+            stdout, _ = proc.communicate(payload, timeout=timeout + 12)
+        except KeyboardInterrupt:
+            stop_command(proc)
+            raise
+        except subprocess.TimeoutExpired:
+            stop_command(proc)
+            raise RuntimeError(f"Docker {step} timed out after {timeout}s") from None
+        finally:
+            timer.cancel()
+            timer.join()
+    if expired:
+        raise RuntimeError(f"Docker {step} timed out after {timeout}s")
+    if payload is not None and proc.returncode == 124:
+        raise RuntimeError("Nova wallet test timed out after 300s")
+    if payload is not None:
+        # Only the test helper writes here. It never echoes raw wallet output.
+        print(stdout.decode().strip(), flush=True)
+    if proc.returncode:
+        raise RuntimeError(f"Docker {step} failed (exit {proc.returncode})")
+    return stdout.decode().strip()
+
+
+def preflight(config, project):
+    for kind in ("networks", "volumes"):
+        for key, resource in config[kind].items():
+            if resource.get("external") or resource["name"] != f"{project}_{key}":
+                raise RuntimeError(f"Expected project-scoped {kind}")
+    if not all(network.get("internal") for network in config["networks"].values()):
+        raise RuntimeError("Both test networks must be internal")
+    services = config["services"]
+    for name, service in services.items():
+        if (
+            any(service.get(k) for k in ("privileged", "devices", "ports", "container_name", "network_mode"))
+            or any(v["type"] != "volume" for v in service.get("volumes", []))
+            or service.get("restart") != "no"
+        ):
+            raise RuntimeError(f"Unexpected isolation settings for {name}")
+    if (
+        services["deployer"]["environment"]["NETWORK"] != "local"
+        or services["manager"]["environment"]["CHANNEL_TYPE"] != "tcp"
+        or services["authorityservice"]["environment"]["CHAIN_ID"] != "31337"
+    ):
+        raise RuntimeError("Expected the local TCP configuration for Anvil 31337")
+
+    subnet = ipaddress.ip_network(config["networks"]["pes_network"]["ipam"]["config"][0]["subnet"])
+    networks = docker("network", "ls", "-q").split()
+    if networks:
+        for network in json.loads(docker("network", "inspect", *networks)):
+            for item in network["IPAM"].get("Config") or []:
+                if item.get("Subnet") and subnet.overlaps(ipaddress.ip_network(item["Subnet"])):
+                    raise RuntimeError(f"Subnet {subnet} is already in use. No services started.")
+    docker(
+        "image",
+        "inspect",
+        "--format",
+        "{{.Id}}",
+        *{s["image"] for s in services.values()},
+        step="image check (preload the test images)",
+    )
+
+
+def wallet_payload(directory, account):
+    files = {}
+    for name, expected in SHA256.items():
+        data = (directory / name).read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise RuntimeError(f"SHA-256 mismatch for {name}. Use the Nova v0.3.0 release.")
+        files[name] = data
+    files["test-account"] = account.removeprefix("0x").encode()
+    files["wallet.py"] = (HERE / "wallet.py").read_bytes()
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, data in files.items():
+            info = tarfile.TarInfo(name)
+            info.mode = 0o700 if name == "novaw-linux" else 0o600
+            info.size = len(data)
+            archive.addfile(info, io.BytesIO(data))
+    return stream.getvalue()
+
+
+def has_resources(project):
+    label = f"label=com.docker.compose.project={project}"
+    return any(
+        docker(*args, "--filter", label)
+        for args in (
+            ("ps", "-aq"),
+            ("network", "ls", "-q"),
+            ("volume", "ls", "-q"),
+        )
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("artifacts", type=Path, help="directory with the three Nova v0.3.0 release files")
+    parser.add_argument("--stop-authority", action="store_true", help="simulate an outage (expect exit 1)")
+    args = parser.parse_args()
+    project = "nova-smoke-" + secrets.token_hex(6)
+
+    def compose(*command, **kwargs):
+        return docker(
+            "compose",
+            "-p",
+            project,
+            "--env-file",
+            KIT / ".env.dev",
+            "-f",
+            KIT / "docker-compose.yml",
+            "-f",
+            HERE / "compose.yaml",
+            *command,
+            step=f"compose {command[0]}",
+            **kwargs,
+        )
+
+    endpoint = docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+    if not endpoint.startswith(("unix://", "npipe://")):
+        raise RuntimeError("Use a local Docker Engine")
+    # Keep cleanup on this engine even if another shell switches contexts.
+    ENV.pop("DOCKER_CONTEXT", None)
+    ENV["DOCKER_HOST"] = endpoint
+    config = json.loads(compose("config", "--format", "json"))
+    payload = wallet_payload(args.artifacts, config["services"]["deployer"]["environment"]["PRIVATE_KEY"])
+    preflight(config, project)
+    if has_resources(project):
+        raise RuntimeError(f"Compose project {project} already exists")
+
+    print(f"Starting {project}", flush=True)
+    try:
+        compose("up", "--pull", "never", "--no-build", "-d", timeout=180)
+        if args.stop_authority:
+            print("Stopping authorityservice for the negative test", flush=True)
+            compose("stop", "--timeout", "8", "authorityservice", timeout=25)
+        deployed = compose(
+            "exec",
+            "-T",
+            "manager",
+            "grep",
+            "-E",
+            "^CHAIN_(PROCESSOR|TEEAUTHENTICATOR)_ADDRESS=",
+            "/deploy-data/deployed_addresses.env",
+        )
+        addresses = dict(re.findall(r"""^CHAIN_(\w+)_ADDRESS=['"]?(0x[a-fA-F0-9]{40})""", deployed, re.M))
+        print("Checking the Nova wallet", flush=True)
+        compose(
+            "exec",
+            "-T",
+            "nova-test",
+            "sh",
+            "-ec",
+            'umask 077; tar -xf -; exec timeout 300 python -uB wallet.py "$@" 2>&1',
+            "test",
+            addresses["PROCESSOR"],
+            addresses["TEEAUTHENTICATOR"],
+            timeout=330,
+            payload=payload,
+        )
+        if args.stop_authority:
+            raise RuntimeError("Wallet unexpectedly succeeded during the outage")
+    finally:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, signal.SIG_IGN)
+        print(f"Removing {project}", flush=True)
+        compose("down", "--volumes", "--timeout", "12", timeout=90)
+        if has_resources(project):
+            raise RuntimeError(f"Resources remain for {project}")
+        print(f"Removed {project}", flush=True)
+    print("PASS: Nova deposit")
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("Interrupted")
+    except (RuntimeError, OSError, KeyError, ValueError) as error:
+        sys.exit(f"FAIL: {error}")
