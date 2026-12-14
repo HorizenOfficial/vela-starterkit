@@ -12,6 +12,7 @@ The [docs/](docs/) folder contains the following guides (recommended reading ord
 | 2 | [Private Transfer App](docs/2_private-transfer-app.md) | Step-by-step walkthrough for building a WASM app (Go code snippets) |
 | 3 | [TypeScript Client Library](docs/3_typescript-client.md) | Browser-side integration: key derivation, encryption, request submission |
 | 4 | [Building a Trigger-Contract App on Vela](docs/4_trigger-contract-app.md) | Step by step walk through the implementation of a WASM application that drives an external trigger contract |
+| 5 | [WASM Host ABI Reference](docs/5_wasm-host-abi.md) | Language-neutral host/guest contract: encodings, memory, fuel and fees, deploy descriptor, trusted requests, re-execution and finality |
 
 ## Local Test Environment
 

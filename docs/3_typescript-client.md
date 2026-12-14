@@ -530,7 +530,7 @@ console.log("Assigned applicationId:", deployResult?.applicationId);
 
 The contract derives a fresh `applicationId` from the request hash; you learn the value from the `DeployRequestCompleted` event.
 
-To wire the app to an external trigger contract (which can enqueue `TRUSTPROCESS` requests), use `submitDeployRequestWithTrigger` / `submitDeployRequestWithTriggerAndWaitForRequestId` instead — they take the same arguments plus a `trigger` address:
+To wire the app to an external trigger contract (whose non-empty payload makes the `ProcessorEndpoint` enqueue a `TRUSTPROCESS` request), use `submitDeployRequestWithTrigger` / `submitDeployRequestWithTriggerAndWaitForRequestId` instead — they take the same arguments plus a `trigger` address:
 
 ```typescript
 const receipt = await client.submitDeployRequestWithTriggerAndWaitForRequestId(
@@ -665,7 +665,7 @@ import {
 | `submitRequestAndWaitForRequestId(...)` | Same signature as `submitRequest`; waits for receipt and returns `RequestReceipt` |
 | `submitDeployRequest(protocolVersion, maxFeeValue, wasmSha256, constructorParams?)` | Submit a DEPLOYAPP request (caller must hold `DEPLOYER_ROLE`) |
 | `submitDeployRequestAndWaitForRequestId(...)` | Same as `submitDeployRequest`; returns `RequestReceipt` |
-| `submitDeployRequestWithTrigger(protocolVersion, maxFeeValue, wasmSha256, constructorParams, trigger)` | Deploy and register an external `trigger` contract for the app (`ProcessorEndpoint.submitDeployRequestWithTrigger`); the trigger can enqueue `TRUSTPROCESS` requests |
+| `submitDeployRequestWithTrigger(protocolVersion, maxFeeValue, wasmSha256, constructorParams, trigger)` | Deploy and register an external `trigger` contract for the app (`ProcessorEndpoint.submitDeployRequestWithTrigger`); a non-empty trigger payload makes the endpoint enqueue a `TRUSTPROCESS` request |
 | `submitDeployRequestWithTriggerAndWaitForRequestId(...)` | Same as `submitDeployRequestWithTrigger`; returns `RequestReceipt` |
 | `approveToken(tokenAddress, amount)` | ERC-20 `approve` for the ProcessorEndpoint (required before non-ETH `submitRequest`) |
 | `encryptForTee(data)` | Encrypt data for the TEE using ECDH |

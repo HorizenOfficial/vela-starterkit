@@ -43,7 +43,7 @@ A trigger app differs from a normal app in one structural way: a user request do
 ```
 
 The two rules that keep this safe and finite:
-- **The trigger only enqueues a `TRUSTPROCESS` when `getTrustProcessPayload` returns non-empty bytes.**
+- **The `ProcessorEndpoint` only enqueues a `TRUSTPROCESS` when the trigger's `getTrustProcessPayload` returns non-empty bytes.**
 - **A `TRUSTPROCESS` carries no `AppEvent`s.** The trigger guards on `appEventData.events.length == 0` and returns `""`, so a trusted request can never spawn another one. This is the loop terminator — every trigger you write must honor it.
 
 Requests of an app with a trigger contract are never batched: each one is settled in its own `stateUpdate` transaction (a `batchStateUpdate` for such an app reverts with `BatchNotAllowed`), so the trigger callbacks always run for exactly one request.
@@ -236,7 +236,7 @@ func main() {} // Required by Go, not used in WASM
 ```
 
 Key points:
-- **`trusted_request` receives only `(appId, payload, state)`** — the payload is **clear text** (the Executor does *not* ECDH-decrypt trusted payloads) and is produced by the trigger contract, not by a user.
+- **`trusted_request` receives only `(appId, payload, state)`** — the payload is **clear text** produced by the trigger contract, signed by no user, so validate it against what your state expects (here, an existing lock); sender and authentication are in [5_wasm-host-abi.md §6](5_wasm-host-abi.md#6-trusted-requests-and-triggers).
 - `allocate`/`deallocate` are provided by `vela-common-go/wasm/utils` and auto-exported by TinyGo.
 - If a `TRUSTPROCESS` request reaches an app that does not export `trusted_request`, the Executor fails it with `trusted_request function not found` — so exporting it is what opts your app into the trigger flow.
 
@@ -729,7 +729,7 @@ A trigger app emits both kinds of Vela events, for different purposes:
 | `ProcessRequest` (execute) | 60 |
 | `TrustedRequest` | 50 |
 
-Fuel is application-defined; set it proportional to computational cost. Note that `TRUSTPROCESS` requests are **not** charged an application fee (the Executor sets it to `0`) and skip the minimum-fee check — their authenticity is established on-chain, not by a user payment — but you still return a `Fuel` value.
+Fuel is application-defined and self-reported; set it proportional to computational cost (fee rules in [5_wasm-host-abi.md §4](5_wasm-host-abi.md#4-fuel-and-fees)). Note that `TRUSTPROCESS` requests are **not** charged an application fee (the Executor sets it to `0`) and skip the minimum-fee check — their authenticity is established on-chain, not by a user payment — but you still return a `Fuel` value.
 
 ---
 
@@ -740,7 +740,7 @@ Standard rules apply — return early via the `Error` field and never leave stat
 - **Idempotency of `trusted_request`.** Resolve each lock exactly once. Deleting the lock on first handling (as above) means a replayed or duplicated `TRUSTPROCESS` finds no lock and errors out instead of double-crediting.
 - **Mind recursion when a `TRUSTPROCESS` emits an `AppEvent`.** It is *not* forbidden for `trusted_request` to emit an `AppEvent` — a trusted request can legitimately fire the trigger again, chaining one `TRUSTPROCESS` into the next. But every `AppEvent` from the trusted path is a new turn of the loop, so you must be very careful to guarantee it terminates. In this app the simplest safe choice is taken: `trusted_request` emits **no** `AppEvent`s, and the trigger's `appEventData.events.length == 0` guard returns `""`, so the round-trip always stops after exactly one trusted request. If you deliberately do chain (e.g. a multi-step settlement), make the termination condition explicit and provable — a monotonic step counter in state, a decreasing amount, or a bounded depth — and gate the `AppEvent` on it, or an app-level bug becomes a never-ending `TRUSTPROCESS` loop.
 
-A failed `process_request` (e.g. insufficient balance) reverts before emitting any withdrawal or app event, so **no** trigger fires and **no** `TRUSTPROCESS` is enqueued — the failure is contained to that request.
+A failed request never reaches the trigger: when a request settles as failed (e.g. `process_request` returns an insufficient-balance error), the `ProcessorEndpoint` refunds it and stops — no claim, no `execute`, no `withdraw`, no `getTrustProcessPayload`, and **no** `TRUSTPROCESS` is enqueued. The failure is contained to that request. The same holds for a failed `trusted_request`, which therefore ends a chain of round-trips.
 
 ---
 

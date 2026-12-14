@@ -685,7 +685,7 @@ If you need to emit a public, application-wide signal (not targeted at any singl
 
 ## Step 7: Fuel
 
-Every operation must return a `Fuel` value representing computation cost. The fee charged to the user is `fuel * weiPerFuelUnit` (configured on-chain). Any remaining deposit is refunded. A minimum fee per request (`MIN_FEE_PER_REQUEST`) is enforced at the contract level.
+Every successful result must return a `Fuel` value ≥ 0 representing computation cost; the host trusts it and turns it into the fee (formula, minimum fee and refunds in [5_wasm-host-abi.md §4](5_wasm-host-abi.md#4-fuel-and-fees)).
 
 | Operation | Fuel |
 |-----------|------|
@@ -700,7 +700,7 @@ Fuel values are application-defined. Set them proportional to the computational 
 
 ## Step 8: Error Handling
 
-Return errors via the `Error` field of the result struct. When an error is returned, the Executor marks the request as failed on-chain and refunds the user.
+Return errors via the `Error` field of the result struct. When an error is returned, the Executor marks the request as failed on-chain and refunds the user (`maxFeeValue` minus the minimum fee, plus any deposited asset). The message is public, and on-chain the `failed to process request: ` prefix plus your text is cut to 100 bytes, which leaves 73 for your text, so keep it short, ASCII and free of secrets (see [5_wasm-host-abi.md §3.3](5_wasm-host-abi.md#33-errors)).
 
 ```go
 // Input validation
@@ -737,7 +737,7 @@ Since your code compiles with TinyGo (not standard Go), keep these limitations i
 | **Determinism required** | No `time.Now()`, no random numbers — same inputs must produce same outputs |
 | **Stateless execution** | Every call runs on a fresh instance, so globals are reset on every call; everything goes through the state parameter |
 | **Allowed host imports** | Only the WASI imports TinyGo emits for a guest with no I/O are accepted; anything else (e.g. `poll_oneoff`, pulled in by `time.Sleep`) is refused at deploy |
-| **Execution limits** | Each guest operation must finish within `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s); memory is capped at 2 GiB and app state at `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB) |
+| **Execution limits** | Each request must finish all its guest calls within `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s); memory is capped at 2 GiB and app state at `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB) |
 | **No panics** | Panics, index-out-of-range and nil dereferences bypass `recover()` and trap; validate inputs and return the `Error` field instead |
 | **JSON serialization** | `encoding/json` works. Keep state structures simple |
 | **Logging** | Use `utils.LogError/Warn/Info/Debug/Trace` — writes to stdout with level prefixes (ERR/WRN/INF/DBG/TRC), captured by host via WASI pipe |
