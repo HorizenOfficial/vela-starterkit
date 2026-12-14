@@ -68,9 +68,9 @@ The primary contract. Manages the request queues and processes state updates. To
 
 - **Request queues**: each application has its own queue. Trigger (`TRUSTPROCESS`) requests and deploys go into global queues that are served first; applications are then served round-robin. Within one application requests are processed in submission order, but not across applications. The Manager reads the next batch via `getPendingRequestsWithStateRoot(maxCount)`; single requests can be looked up with `requestById(id)`.
 
-- **Request submission** (`submitRequest`): Users enqueue `PROCESS`, `DEANONYMIZATION` or `ASSOCIATEKEY` requests. Each request carries an application ID, request type, encrypted payload, a token address (`0x0` = native ETH), an asset amount, and a max fee. `DEPLOYAPP` and `TRUSTPROCESS` are rejected here (`InvalidRequestType`) — deployments use a separate entry point, and trigger-driven `TRUSTPROCESS` requests are submitted by trigger contracts.
+- **Request submission** (`submitRequest`): Users enqueue `PROCESS`, `DEANONYMIZATION` or `ASSOCIATEKEY` requests. Each request carries an application ID, request type, encrypted payload, a token address (`0x0` = native ETH), an asset amount, and a max fee. Every submission entry point also takes a `protocolVersion`, which must be `0` (`PROTOCOL_VERSION`; any other value reverts with `InvalidProtocolVersion`) — see [5_wasm-host-abi.md §5.3](5_wasm-host-abi.md#53-protocolversion). `DEPLOYAPP` and `TRUSTPROCESS` are rejected here (`InvalidRequestType`) — deployments use a separate entry point, and `TRUSTPROCESS` requests are created only by the `ProcessorEndpoint` itself, during `stateUpdate`, when the app's trigger contract returns a non-empty payload.
 - **Meta-transaction submission** (`submitRequestFor`): A facilitator submits a `PROCESS` or `ASSOCIATEKEY` request on behalf of an end user. The user signs an EIP-712 authorization (`REQUEST_AUTHORIZATION_TYPEHASH`) covering `sender`, protocol version, application ID, request type, payload hash, token address, asset amount, nonce, and deadline; the facilitator pays gas and the fee via `msg.value`. Per-user nonces (`facilitatorNonces[sender]`) provide replay protection and are readable via the public getter `facilitatorNonces(user)`. ERC-20 asset transfer uses EIP-2612 `permit` + `transferFrom` — the `depositPermit` field decodes to `(uint8 v, bytes32 r, bytes32 s)`. The resulting `PendingRequest.sender` is the end user; `PendingRequest.facilitator` is the caller.
-- **Deploy submission** (`submitDeployRequest`): Restricted to addresses with `DEPLOYER_ROLE`. Takes a protocol version and a deploy descriptor payload referencing the WASM artifact by its `sha256`. A unique `applicationId` is derived from the request ID for each deploy. A `submitDeployRequestWithTrigger` variant additionally wires the app to an external trigger contract that can enqueue `TRUSTPROCESS` requests.
+- **Deploy submission** (`submitDeployRequest`): Restricted to addresses with `DEPLOYER_ROLE`. Takes a protocol version and a deploy descriptor payload referencing the WASM artifact by its `sha256`. A unique `applicationId` is derived from the request ID for each deploy. A `submitDeployRequestWithTrigger` variant additionally wires the app to an external trigger contract, whose non-empty `getTrustProcessPayload` return makes the endpoint enqueue a `TRUSTPROCESS` request.
 - **State update** (`stateUpdate`): Called by the Manager after execution. Verifies the TEE signature, updates the on-chain state root, emits encrypted events, processes withdrawals and refunds via pull-payment claims and sends calls to the app's trigger contract, if present. The TEE also reports success/failure inline via `errorCode` + `errorMsg`. The contract enforces the round-robin turn: updating an application other than the selected one reverts with `ApplicationNotSelected`, and skipping a non-empty priority queue reverts with `PriorityQueueNotServed`. Queue heads younger than `selectionGrace` (default 60 s, set via `updateSelectionGrace`) are ignored when checking the turn.
 - **Batch state update** (`batchStateUpdate`): Settles up to `MAX_BATCH_SIZE` requests of one application in a single transaction, with one TEE signature over all entries. Emits `BatchProcessed(applicationId, entryHashes)`, and each request still emits its own `RequestCompleted`, `UserEvent`, `AppEvent`, `Refund` and `Withdrawal` events. Trigger requests, deploys and requests of apps with a trigger contract are always settled one per transaction.
 - **Claims** (`claim`, `pendingClaims`): Withdrawal and refund amounts are credited to per-token pull-payment balances; recipients call `claim(tokenAddress, payee)` to collect.
@@ -216,7 +216,7 @@ After the last request: sign all entry hashes once with the secp256k1 SigningKey
 return the UpdatePayloads + batch signature + final encrypted ApplicationState + optional DeanonymizationReports
 ```
 
-Each WASM call runs on a fresh guest instance and is bounded by `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s); a guest that exceeds it is interrupted and the request fails on-chain with `WASM_INTERNAL` (`guest execution timed out`). A new state larger than `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB) fails the request with `REQUEST_FUNC_FAILED` (`APP_STATE_TOO_LARGE`) and leaves the state unchanged. See [4.9](#49-application-side-constraints).
+Each WASM call runs on a fresh guest instance. Each request is bounded by `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s), one budget covering module instantiation (including any WASM start section) and every guest call the request makes; a guest that exceeds it is interrupted and the request fails on-chain with `WASM_INTERNAL` (`guest execution timed out`). A new state larger than `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB) fails the request with `REQUEST_FUNC_FAILED` (`APP_STATE_TOO_LARGE`) and leaves the state unchanged. See [4.9](#49-application-side-constraints).
 
 ---
 
@@ -226,8 +226,8 @@ Each WASM call runs on a fresh guest instance and is bounded by `EXECUTOR_GUEST_
 
 A deploy has two phases: off-chain WASM artifact upload, then on-chain `submitDeployRequest`.
 
-1. The deployer (must hold `DEPLOYER_ROLE`) uploads the WASM binary to the Authority Service, which stores it in the shared artifact folder keyed by `sha256(wasm)`.
-2. The deployer calls `submitDeployRequest(protocolVersion, payload)` on `ProcessorEndpoint`, where `payload` is a JSON deploy descriptor: `{ "mode": "artifact_ref", "artifactId": "sha256:<hex>", "wasmSha256": "<hex>", "constructorParams": … }`.
+1. The deployer (must hold `DEPLOYER_ROLE`) uploads the WASM binary to the Authority Service, which stores it in the shared artifact folder keyed by `sha256(wasm)`. This must happen before the Manager picks up the deploy request, or the deploy fails on-chain with `wasm module is empty`.
+2. The deployer calls `submitDeployRequest(protocolVersion, payload)` on `ProcessorEndpoint`, where `payload` is a JSON deploy descriptor: `{ "mode": "artifact_ref", "artifactId": "sha256:<hex>", "wasmSha256": "<hex>", "constructorParams": … }`. Both hashes are the same 64 lower-case hex digits and unknown fields are rejected; see [5_wasm-host-abi.md §5](5_wasm-host-abi.md#5-deploying-artifact-upload-and-deploy-descriptor) for the upload endpoint and the full rules.
 3. The contract derives a fresh `applicationId` from the request hash and enqueues the deploy.
 
 To wire the app to an external trigger contract (for the `TRUSTPROCESS` / `trusted_request` flow), the trigger contract must be deployed **before** the deploy request, and the deployer calls `submitDeployRequestWithTrigger(protocolVersion, payload, trigger)` instead of `submitDeployRequest`, passing the already-deployed trigger contract address.
@@ -295,7 +295,7 @@ User                     Blockchain              Manager                Executor
 
 ### 3.3 Process Request with Trigger Contract
 
-When an app is deployed with a trigger contract (via `submitDeployRequestWithTrigger`, see [3.1](#31-deploy-application)), a normal request can spawn a follow-up `TRUSTPROCESS` request that runs the app's `trusted_request` export. Nothing external fires the trigger directly — it is invoked **on-chain as a side effect of finalizing any normal request** (`PROCESS`, `ASSOCIATEKEY`, `DEANONYMIZATION`, or a prior `TRUSTPROCESS`) for that app.
+When an app is deployed with a trigger contract (via `submitDeployRequestWithTrigger`, see [3.1](#31-deploy-application)), a normal request can spawn a follow-up `TRUSTPROCESS` request that runs the app's `trusted_request` export. Nothing external fires the trigger directly — it is invoked **on-chain as a side effect of finalizing any successful request** (`PROCESS`, `ASSOCIATEKEY`, `DEANONYMIZATION`, or a prior `TRUSTPROCESS`) for that app. A request that settles as failed never reaches the trigger: no callback runs and no `TRUSTPROCESS` is enqueued.
 
 The trigger callbacks all run inside `stateUpdate`, in strict order, each in an isolated `try/catch` so a reverting trigger can never block the state update:
 
@@ -309,7 +309,7 @@ The `TRUSTPROCESS` request goes into a **separate, higher-priority trigger queue
 ```
 Trigger contract          Blockchain              Manager                Executor
   │                          │                      │                      │
-  │  (a normal request for the app is processed and reaches stateUpdate)   │
+  │  (a normal request for the app succeeds and reaches stateUpdate)       │
   │                          │<── stateUpdate ──────│                      │
   │                          │── credit withdrawals │                      │
   │<── claim (unshield) ─────│                      │                      │
@@ -356,6 +356,8 @@ An authorized authority submits a `DEANONYMIZATION` request. The Executor passes
 ## 4. WASM Guest Interface
 
 To develop a new WASM application for Vela CCE, you implement a TinyGo program that exports specific functions, compile it to WASM with `tinygo build -target=wasi`, and deploy it on-chain.
+
+This section uses Go examples. For the language-neutral contract — input and result encodings, memory ownership, fees, deploy descriptor, re-execution and finality — see [5_wasm-host-abi.md](5_wasm-host-abi.md).
 
 ### 4.1 Required Exports
 
@@ -448,7 +450,9 @@ When `requestType` is `DEANONYMIZATION` (value 2), the application **must** popu
 
 #### `trusted_request(appId: i64, payloadPtr: *byte, payloadLen: i32, statePtr: *byte, stateLen: i32) -> *byte` (optional)
 
-Called for `TRUSTPROCESS` requests, which are enqueued by an external trigger contract (see `submitDeployRequestWithTrigger`) rather than an end user. Unlike `process_request`, it receives **no sender and no `requestType`** — the trusted path never reads a sender, and the request type is implicit. It returns a `ProcessResult`, exactly like `process_request`.
+Called for `TRUSTPROCESS` requests, which the `ProcessorEndpoint` enqueues from the payload returned by the app's trigger contract (see `submitDeployRequestWithTrigger`) rather than on behalf of an end user. Unlike `process_request`, it receives **no sender and no `requestType`** — the trusted path never reads a sender, and the request type is implicit. It returns a `ProcessResult`, exactly like `process_request`.
+
+On-chain, the request's `sender` is the trigger contract's address and it carries no asset and no fee. Only the `ProcessorEndpoint` can create it, during `stateUpdate`, from the registered trigger's `getTrustProcessPayload`. The payload is clear text, public, and signed by no user: its only guarantee is that it came from this app's trigger, so validate it like any other input (see [5_wasm-host-abi.md §6](5_wasm-host-abi.md#6-trusted-requests-and-triggers)).
 
 ```go
 //export trusted_request
@@ -477,6 +481,8 @@ func deallocate(ptr *byte, size int32) // frees previously allocated memory
 
 The `utils` package also provides `BytesToPtr` for returning results (4-byte little-endian length prefix + data) and `PtrToString` for reading host-provided data.
 
+The host owns the input buffers it allocates and frees them with `deallocate` after the call; it also frees the result buffer with `deallocate(offset, 4+length)`. `deallocate` is optional (the host skips it if absent). `allocate` returning `0` fails the request, and empty inputs are passed as pointer `0`, length `0` without calling `allocate`.
+
 #### `get_memory_stats() -> *byte` (optional)
 
 Returns memory allocation statistics. Useful for debugging.
@@ -485,7 +491,7 @@ Returns memory allocation statistics. Useful for debugging.
 
 Common WASM types are provided by the shared library `github.com/HorizenOfficial/vela-common-go/wasm/types`. This library defines the core types (`Address`, `Uint256`, `PlainEvent`, `AppEvent`, `Withdrawal`, result structs) and helper functions (`SerializeAndWriteResult`, `PtrToAddress`, `PtrToUint256`). The utility functions (`PtrToString`, `BytesToPtr`, `allocate`/`deallocate`, `get_allocated_memory_stats`, logging) are in `vela-common-go/wasm/utils`.
 
-The WASM guest module still communicates with the host via JSON serialization — both sides define compatible types independently. The guest cannot import host packages (e.g., `go-ethereum`), but it now shares type definitions with other WASM applications through the common library.
+The WASM guest module still communicates with the host via JSON serialization — both sides define compatible types independently. In that JSON, byte slices (`state`, `data`, `report`) are base64 strings, `Uint256` and `Address` values are `"0x…"` hex strings, and `eventSubType` is an array of 32 numbers; the full field table is in [5_wasm-host-abi.md §3.2](5_wasm-host-abi.md#32-result-json). The guest cannot import host packages (e.g., `go-ethereum`), but it now shares type definitions with other WASM applications through the common library.
 
 **Core types** (defined in `vela-common-go/wasm/types`):
 
@@ -523,11 +529,11 @@ The Executor routes requests by type to the appropriate WASM export:
 | 1 | `PROCESS` | `submitRequest` | `deposit` (if `assetAmount > 0`) + `process_request(requestType=1)` |
 | 2 | `DEANONYMIZATION` | `submitRequest` (AuthorityRegistry-gated) | `process_request(requestType=2)` — app returns report in `ProcessResult.Report` |
 | 3 | `ASSOCIATEKEY` | `submitRequest` | None (handled entirely by the Executor) |
-| 4 | `TRUSTPROCESS` | External trigger contract (not `submitRequest`) | `trusted_request` (no sender, no requestType) |
+| 4 | `TRUSTPROCESS` | `ProcessorEndpoint`, during `stateUpdate`, from the trigger's payload (not `submitRequest`) | `trusted_request` (no sender, no requestType) |
 
 The `requestType` is passed to `process_request` as an `int32` parameter. The WASM application uses it to determine which logic to execute (e.g., standard processing vs. deanonymization report generation). This is a change from earlier versions where deanonymization had a separate WASM export.
 
-`submitRequest` rejects `DEPLOYAPP` and `TRUSTPROCESS` with `InvalidRequestType` — deploys must go through `submitDeployRequest` (which derives a fresh `applicationId` from the request hash), and `TRUSTPROCESS` requests are enqueued by trigger contracts.
+`submitRequest` rejects `DEPLOYAPP` and `TRUSTPROCESS` with `InvalidRequestType` — deploys must go through `submitDeployRequest` (which derives a fresh `applicationId` from the request hash), and `TRUSTPROCESS` requests are enqueued by the `ProcessorEndpoint` during `stateUpdate`, from the trigger contract's payload.
 
 ### 4.4 State Management
 
@@ -561,7 +567,13 @@ Return `Withdrawal` entries to transfer funds from the contract to a destination
 
 ### 4.7 Fuel
 
-Each operation must return a `Fuel` value representing computation cost. Fuel is priced at a configurable Wei-per-unit rate. The total fee (fuel cost) plus refund must equal the user's `maxFeeValue`. A minimum fee per request (`MIN_FEE_PER_REQUEST`) is enforced at the contract level.
+Every successful result must return a `Fuel` value ≥ 0. Fuel is **self-reported** by the guest (the host does not meter execution) and trusted for the fee:
+
+- **Success**: fee = `max(totalFuel × EXECUTOR_FUEL_PRICE_PER_UNIT, EXECUTOR_MIN_FEE_PER_REQUEST)`, where `totalFuel` is the `deploy` fuel for `DEPLOYAPP`, otherwise the `deposit` fuel plus the `process_request` fuel (`ASSOCIATEKEY` counts as 10). The refund is `maxFeeValue − fee`; if `maxFeeValue` is lower than the fee, the request fails with `INSUFFICIENT_FUEL`.
+- **Failure**: the contract charges its `minFeePerRequest` (`MIN_FEE_PER_REQUEST`) and refunds the rest of `maxFeeValue`, plus the deposited asset.
+- **`TRUSTPROCESS`**: never charged (`maxFeeValue` and fee are `0`), but the result must still carry `Fuel`.
+
+`maxFeeValue` must be at least `minFeePerRequest` at submission. See [5_wasm-host-abi.md §4](5_wasm-host-abi.md#4-fuel-and-fees).
 
 ### 4.8 Deanonymization Reports
 
@@ -571,9 +583,10 @@ When the request type is `DEANONYMIZATION` (value 2), the Executor calls `proces
 
 - **TinyGo limitations**: Not all Go stdlib packages are available. Avoid `reflect`-heavy code, `net`, `os` (beyond basics), etc.
 - **Stateless execution**: Every guest call runs on a fresh instance, so globals are reset on every call. All state must be serialized/deserialized each call and passed through the state parameter.
-- **Determinism**: Results must be deterministic for the same inputs. Avoid `time.Now()`, random number generation, or other non-deterministic operations.
-- **Allowed host imports**: Only these WASI imports may be declared: `args_get`, `args_sizes_get`, `clock_time_get`, `environ_get`, `environ_sizes_get`, `fd_write`, `proc_exit`, `random_get` (what TinyGo emits for a guest that does no I/O). A module declaring anything else is refused at deploy — e.g. linking `time.Sleep` anywhere reachable imports `poll_oneoff`.
-- **Execution time**: Each guest operation must finish within `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s), or it is interrupted and the request fails.
+- **Determinism**: Results must be deterministic for the same inputs. Avoid `time.Now()`, random number generation, or other non-deterministic operations. The same request can be executed more than once (after a failed settlement or a reorg) and only the settled run counts — see [5_wasm-host-abi.md §7](5_wasm-host-abi.md#7-ordering-re-execution-and-finality).
+- **No `_start` / `_initialize`**: The host never calls these WASI entry points; only the module's WASM start section runs, at every instantiation. Each export must work when called directly on a fresh instance.
+- **Allowed host imports**: Only these WASI imports may be declared: `args_get`, `args_sizes_get`, `clock_time_get`, `environ_get`, `environ_sizes_get`, `fd_write`, `proc_exit`, `random_get` (what TinyGo emits for a guest that does no I/O). A module declaring anything else is refused before any of its code runs (at deploy, a signed `WASM_INTERNAL` failure) — e.g. linking `time.Sleep` anywhere reachable imports `poll_oneoff`.
+- **Execution time**: Each request must finish within `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s) — including instantiation, the start section, and both `deposit` and `process_request` when the request carries an asset — or it is interrupted and the request fails.
 - **Memory**: Guest linear memory is capped by `EXECUTOR_MAX_GUEST_MEMORY_BYTES` (default and maximum 2 GiB). Implement `allocate`/`deallocate` in your `utils` package. The host manages memory lifecycle via these exports.
 - **State size**: The application state is capped by `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB), before and after each call.
 - **No panics**: Explicit panics, index-out-of-range, nil dereference and out-of-memory bypass `recover()` and reach the host as a trap. Check inputs and return the `Error` field instead.
@@ -605,13 +618,15 @@ When the request type is `DEANONYMIZATION` (value 2), the Executor calls `proces
 4. Rolls back LevelDB to matching version
 5. Resumes processing from rolled-back state
 
+The Manager reads at the latest block and does not wait for confirmations, so a settlement it has submitted — with its events, refunds and withdrawal credits — can be removed by a reorg, and the request is then executed again. Clients should treat a request's result as final only once the block containing its settlement is final on the chain. See [5_wasm-host-abi.md §7](5_wasm-host-abi.md#7-ordering-re-execution-and-finality).
+
 ### Keyset Recovery
 
 On Executor restart, the keyset recovery mechanism (controlled by `EXECUTOR_KEYSET_RECOVERY_TYPE`) restores the keyset. In production, the handshake protocol recovers the keyset from encrypted recovery data stored by the Manager. In development, fixed keys from environment variables are used. This ensures the same signing address and encryption keys are used across restarts, maintaining continuity with on-chain identity.
 
 ### Error Handling
 
-- **Transient errors** (WASM failure, invalid payload): Mark request failed on-chain, refund user, continue polling.
+- **Transient errors** (WASM failure, invalid payload): Mark request failed on-chain, refund the user (`maxFeeValue` minus the minimum fee, plus any deposited asset), continue polling. The on-chain error message is cut to 100 bytes.
 - **Fatal errors** (storage corruption, unrecoverable state mismatch): Shutdown for manual intervention.
 - **Blockchain submission errors**: Detect reorg vs. permanent failure; rollback or mark failed accordingly.
 
@@ -691,7 +706,7 @@ Only the chain RPC (port 8545), authority service (port 8081), and subgraph quer
 | `EXECUTOR_MIN_FEE_PER_REQUEST` | Minimum fee enforced per request |
 | `EXECUTOR_MAX_APP_STATE_SIZE` | Max application state size in bytes, before and after each guest call (default 10 MiB, `0` = no limit) |
 | `EXECUTOR_MAX_GUEST_MEMORY_BYTES` | Max linear memory per WASM guest in bytes (`0` = default 2 GiB, which is also the maximum) |
-| `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` | Wall-clock limit for one guest operation in ms (`0` = default 10000, max 300000). Must stay at least 3 s below `MANAGER_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC`, or the executor refuses the manager at handshake |
+| `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` | Wall-clock budget per request in ms, shared by all its guest calls including instantiation (`0` = default 10000, max 300000). Must stay at least 3 s below `MANAGER_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC`, or the executor refuses the manager at handshake |
 | `EXECUTOR_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC` | Executor-side request timeout |
 | `LOG_SERVER_IP_HOST` | Log server IP (points to Manager) |
 | `EXECUTOR_LOG_*` | Logging configuration (kind, console, file, level, color) |
