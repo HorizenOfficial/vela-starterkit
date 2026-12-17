@@ -232,6 +232,7 @@ def main():
         raise RuntimeError(f"Compose project {project} already exists")
 
     print(f"Starting {project}", flush=True)
+    completed = False
     try:
         compose("up", "--pull", "never", "--no-build", "-d", timeout=180)
         if args.stop_authority:
@@ -265,14 +266,23 @@ def main():
         )
         if args.stop_authority:
             raise RuntimeError("Wallet unexpectedly succeeded during the outage")
+        completed = True
     finally:
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, signal.SIG_IGN)
         print(f"Removing {project}", flush=True)
-        compose("down", "--volumes", "--timeout", "12", timeout=90)
-        if has_resources(project):
-            raise RuntimeError(f"Resources remain for {project}")
-        print(f"Removed {project}", flush=True)
+        try:
+            compose("down", "--volumes", "--timeout", "12", timeout=90)
+            if has_resources(project):
+                raise RuntimeError("Resources remain after compose down")
+        except (RuntimeError, OSError) as error:
+            message = f"Cleanup failed for {project}: {error}"
+            if completed:
+                raise RuntimeError(message) from error
+            # Keep the original test failure or interrupt as the exit reason.
+            print(message, file=sys.stderr, flush=True)
+        else:
+            print(f"Removed {project}", flush=True)
     if args.multi_app:
         print("PASS: Nova ETH + mock USDC across two apps, isolated balances and combined claims")
         return

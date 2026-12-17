@@ -108,3 +108,5 @@ python tests/nova/run.py ../nova-artifacts --stop-authority
 ```
 
 This stops only the test project's authority service. Expect `authorityservice:8081 did not become ready`, cleanup and exit code 1.
+
+If cleanup also fails, the runner reports the project name and cleanup error on stderr and preserves the original failure. A cleanup failure alone also exits with an error. To test these paths without Docker, run `python -m unittest discover -s tests/nova -p test_run.py`.
