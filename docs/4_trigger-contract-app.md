@@ -228,7 +228,8 @@ func trusted_request(appId int64, payloadPtr *byte, payloadLen int32,
 
 //export get_memory_stats
 func get_memory_stats() *byte {
-    result := utils.GetAllocatedMemoryStats()
+    mapSize, totalBytes := utils.GetAllocatedMemoryStats()
+    result := types.MemoryStats{MapSize: mapSize, CumulativeMemorySize: totalBytes}
     return types.SerializeAndWriteResult(result)
 }
 
