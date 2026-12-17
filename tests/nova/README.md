@@ -1,6 +1,6 @@
 # Nova payment integration test
 
-Run these tests from the Starter Kit root to verify deposits, private transfers between two wallets, withdrawals and public payouts. Choose ETH (default), mock USDC (`--erc20`) or both assets in one app (`--mixed`).
+Run these tests from the Starter Kit root to verify deposits, private transfers between two wallets, withdrawals and public payouts. Choose ETH (default), mock USDC (`--erc20`) or both assets in one app (`--mixed`) or two apps (`--multi-app`).
 
 ## Before the first run
 
@@ -35,7 +35,7 @@ For each deposit, transfer and withdrawal, the test matches the new submission I
 
 Bob's pending balance must increase by the withdrawal plus any unused portion of the 100 wei request fee. The test checks the claim receipt and verifies that the public balance increase plus gas equals the entire pending amount, including earlier fee refunds. Pending claims must then be zero. A second claim must report that there is nothing to claim.
 
-A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset and 600 seconds for both. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
+A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for `--multi-app`. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
 
 ## Run with mock USDC
 
@@ -79,6 +79,27 @@ Bob withdraws both assets before claiming either. He repeats the sequence with d
 | 2 | 0.15 | 0.200003 | ETH, then USDC | 0.05 | 0.054317 |
 
 After each withdrawal and claim, the test checks both wallets' public, private and pending balances and the processor's custody for each asset. The first claim must leave the other payout intact. Every paid claim is immediately retried and the retry must send no transaction. Bob's pending balances must both be zero at the end of each round. Alice retains 0.4 private ETH and 0.580246 private USDC.
+
+## Run with ETH and mock USDC across two apps
+
+Use the same four files as the mock USDC test.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --multi-app
+```
+
+Alice deploys the same payment app twice on one processor. Alice and Bob register the same keys with both application IDs. Both apps use a single six-decimal mock USDC contract. The test alternates between the apps and uses distinct amounts to make a mix-up visible.
+
+| App | Asset | Alice deposits | Alice sends Bob | Bob withdraws | Final app custody |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A | ETH | 1 | 0.6 | 0.4 | 0.6 |
+| B | USDC | 2.345678 | 1.234567 | 0.700002 | 1.645676 |
+| B | ETH | 0.7 | 0.3 | 0.12 | 0.58 |
+| A | USDC | 1.234567 | 0.654321 | 0.400001 | 0.834566 |
+
+After each operation the test checks both wallets' private balances in both apps. Only the selected app should receive the new payment request. Each app's custody must equal its two private balances for that asset, and their sum must match total custody.
+
+Bob completes all four withdrawals before claiming. Pending claims are shared across applications for a given recipient and asset. With app A selected, Bob claims 1.100003 USDC. The full 0.52 ETH plus fee refunds must still be pending. With app B selected, he claims that ETH. The test verifies both receipts, gas costs, empty retries and the final balances.
 
 ## Check the failure path
 

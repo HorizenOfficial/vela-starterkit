@@ -163,6 +163,7 @@ def wallet_payload(directory, account, erc20=False):
             raise RuntimeError("SHA-256 mismatch for MockERC20.go. Use Vela v0.3.0.")
         files["mock.hex"] = re.search(rb'Bin: "(0x[0-9a-fA-F]+)"', binding)[1]
         files["erc20.py"] = (HERE / "erc20.py").read_bytes()
+        files["multi_app.py"] = (HERE / "multi_app.py").read_bytes()
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
         for name, data in files.items():
@@ -192,9 +193,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--erc20", action="store_true", help="run the six-decimal mock USDC scenario")
     mode.add_argument("--mixed", action="store_true", help="test ETH and mock USDC claims in both orders")
+    mode.add_argument("--multi-app", action="store_true", help="test ETH and mock USDC across two Nova apps")
     args = parser.parse_args()
-    use_token = args.erc20 or args.mixed
+    use_token = args.erc20 or args.mixed or args.multi_app
     wallet_timeout = 600 if args.mixed else 300
+    script = "erc20.py" if use_token else "wallet.py"
+    if args.multi_app:
+        wallet_timeout = 900
+        script = "multi_app.py"
     project = "nova-smoke-" + secrets.token_hex(6)
 
     def compose(*command, **kwargs):
@@ -250,7 +256,7 @@ def main():
             "-ec",
             f'umask 077; tar -xf -; exec timeout {wallet_timeout} python -uB "$@" 2>&1',
             "test",
-            "erc20.py" if use_token else "wallet.py",
+            script,
             addresses["PROCESSOR"],
             addresses["TEEAUTHENTICATOR"],
             *(["--mixed"] if args.mixed else []),
@@ -267,6 +273,9 @@ def main():
         if has_resources(project):
             raise RuntimeError(f"Resources remain for {project}")
         print(f"Removed {project}", flush=True)
+    if args.multi_app:
+        print("PASS: Nova ETH + mock USDC across two apps, isolated balances and combined claims")
+        return
     if args.mixed:
         print("PASS: Nova ETH + mock USDC in one app, both claim orders")
         return

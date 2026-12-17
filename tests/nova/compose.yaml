@@ -54,4 +54,4 @@ services:
     working_dir: /wallet
     tmpfs:
       - /wallet:exec,nosuid,nodev,size=64m,uid=1000,gid=1000,mode=0700
-    command: ["sleep", "900"]
+    command: ["sleep", "1200"]

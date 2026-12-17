@@ -193,6 +193,23 @@ def check_chain(processor, authenticator):
     wait_for_authority()
 
 
+def deploy_app(alice):
+    select_wallet(alice)
+    cli("getaddress", expected=rf"(?i)^{ACCOUNT}$")
+    options = ["--allowed-tokens", "USDC"] if "token.USDC.address" in alice else []
+    app = cli(
+        "deployapp",
+        "--wasm",
+        "./payment_app.wasm",
+        "--max-value-fee",
+        "100 wei",
+        *options,
+        expected=r"^Deploy app completed successfully\. ApplicationID: ([1-9][0-9]{0,19})$",
+    )[1]
+    print("ApplicationID", app)
+    return app
+
+
 def setup_wallets(processor, authenticator, token=None):
     CONF.write_bytes(Path("wallet.conf.template").read_bytes())
     key = cli("generatekeys", expected=r"^P521:\s*([0-9a-fA-F]+)$")[1]
@@ -207,22 +224,9 @@ def setup_wallets(processor, authenticator, token=None):
         "BlockchainPollingInterval": "2",
         "BlockchainPollingTimeout": "80",
     }
-    options = []
     if token:
         alice.update({"token.USDC.address": token, "token.USDC.decimals": "6"})
-        options = ["--allowed-tokens", "USDC"]
-    select_wallet(alice)
-    cli("getaddress", expected=rf"(?i)^{ACCOUNT}$")
-    app = cli(
-        "deployapp",
-        "--wasm",
-        "./payment_app.wasm",
-        "--max-value-fee",
-        "100 wei",
-        *options,
-        expected=r"^Deploy app completed successfully\. ApplicationID: ([1-9][0-9]{0,19})$",
-    )[1]
-    print("ApplicationID", app)
+    app = deploy_app(alice)
     alice["ApplicationID"] = app
     register()
 
