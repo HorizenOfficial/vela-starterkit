@@ -1,6 +1,6 @@
 # Nova payment integration test
 
-Run this from the Starter Kit root to verify a deposit, a private transfer between two wallets, a withdrawal and the final public payout.
+Run these tests from the Starter Kit root to verify deposits, private transfers between two wallets, withdrawals and public payouts. Choose ETH (default), mock USDC (`--erc20`) or both assets in one app (`--mixed`).
 
 ## Before the first run
 
@@ -35,7 +35,7 @@ For each deposit, transfer and withdrawal, the test matches the new submission I
 
 Bob's pending balance must increase by the withdrawal plus any unused portion of the 100 wei request fee. The test checks the claim receipt and verifies that the public balance increase plus gas equals the entire pending amount, including earlier fee refunds. Pending claims must then be zero. A second claim must report that there is nothing to claim.
 
-A successful run ends with `PASS: Nova deposit -> private transfer -> withdrawal -> claim` and exit code 0. Startup is limited to 180 seconds and the wallet test to 300 seconds. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
+A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset and 600 seconds for both. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
 
 ## Run with mock USDC
 
@@ -60,6 +60,25 @@ The test rejects a deposit with seven decimal places, then tries to deposit 1.23
 | Claim and repeat | 8.765433 | 0.580246 | 0.254320 | 0 | 0.400001 | 0.834566 |
 
 The test compares both wallets' balances with on-chain balances, allowance, custody and pending claims in integer token units. During withdrawal the processor still holds the pending tokens. The claim receipt must show exactly one USDC transfer from the processor to Bob. Only gas is deducted from Bob's ETH and his pending ETH refunds remain available. A repeat USDC claim must send no transaction.
+
+## Run with ETH and mock USDC in one app
+
+Use the same four files as the mock USDC test. Run this mode on its own.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --mixed
+```
+
+Alice and Bob keep the same wallets and application ID throughout. After the mock USDC deposit and transfer above, Alice deposits 1 ETH and sends Bob 0.6 ETH privately. The test verifies that both ETH operations leave the USDC balances intact.
+
+Bob withdraws both assets before claiming either. He repeats the sequence with different amounts and reverses the order of the claims. The table shows principal only. For each withdrawal the test adds exactly `100 wei - RequestCompleted.applicationFees` to Bob's pending ETH, including when he withdraws USDC.
+
+| Round | ETH withdrawn | USDC withdrawn | Claim order | Bob's remaining private ETH | Bob's remaining private USDC |
+| --- | ---: | ---: | --- | ---: | ---: |
+| 1 | 0.4 | 0.400001 | USDC, then ETH | 0.2 | 0.254320 |
+| 2 | 0.15 | 0.200003 | ETH, then USDC | 0.05 | 0.054317 |
+
+After each withdrawal and claim, the test checks both wallets' public, private and pending balances and the processor's custody for each asset. The first claim must leave the other payout intact. Every paid claim is immediately retried and the retry must send no transaction. Bob's pending balances must both be zero at the end of each round. Alice retains 0.4 private ETH and 0.580246 private USDC.
 
 ## Check the failure path
 

@@ -7,8 +7,8 @@ from functools import lru_cache
 from pathlib import Path
 
 from wallet import (
-    ACCOUNT, check_chain, claim, cli, events, pending, rpc, run_wallet,
-    select_wallet, setup_wallets, submitted, verify_request,
+    ACCOUNT, ETH, check_chain, claim, cli, events, pending, private_balance, rpc, run_wallet,
+    select_wallet, setup_wallets, submitted, verify_request, withdraw,
 )
 
 SUPPLY = 10_000_000
@@ -16,6 +16,7 @@ DEPOSIT = 1_234_567
 TRANSFER = 654_321
 WITHDRAW = 400_001
 USDC = ("--token", "USDC")
+NATIVE = "0x" + "00" * 20
 
 
 def check(label, actual, expected):
@@ -23,8 +24,9 @@ def check(label, actual, expected):
         raise SystemExit(f"{label}: expected {expected}, got {actual}")
 
 
-def amount(units):
-    return f"{units // 10**6}.{units % 10**6:06d}".rstrip("0").rstrip(".")
+def amount(units, decimals=6):
+    whole, fraction = divmod(units, 10**decimals)
+    return f"{whole}.{fraction:0{decimals}d}".rstrip("0").rstrip(".")
 
 
 def word(value):
@@ -94,7 +96,81 @@ def rejected(app, value, reason, *, before_rpc=False):
     print("Verified rejected deposit of", value, "USDC")
 
 
-def main(processor, authenticator):
+def mixed_claims(processor, token, alice, bob, address, balances):
+    """Keep both assets in one app and settle two pairs of partial withdrawals."""
+    app = alice["ApplicationID"]
+    alice_eth = 4 * ETH // 10
+    bob_eth = 6 * ETH // 10
+    bob_usdc = TRANSFER
+    paid_usdc = 0
+
+    def snapshot(stage, eth_due, usdc_due):
+        balances(stage, SUPPLY - DEPOSIT, paid_usdc, DEPOSIT - TRANSFER, bob_usdc, usdc_due)
+        custody = alice_eth + bob_eth
+        check("app ETH custody", read(processor, "appCustody(uint64,address)", int(app), NATIVE), custody)
+        check("total ETH custody", read(processor, "totalAppCustody(address)", NATIVE), custody)
+        for wallet, owner, private, due in (
+            (alice, ACCOUNT, alice_eth, alice_due),
+            (bob, address, bob_eth, eth_due),
+        ):
+            select_wallet(wallet)
+            public = int(rpc("eth_getBalance", owner, "latest"), 16)
+            cli("getpublicbalance", expected=rf"^{re.escape(amount(public, 18))} ETH$")
+            private_balance(amount(private, 18))
+            check("pending ETH", read(processor, "pendingClaims(address,address)", NATIVE, owner), due)
+            check("wallet pending ETH", pending(), due)
+        print(f"{stage} (wei): custody={custody} pending={eth_due}")
+
+    # The same two wallets already hold private USDC. ETH operations must
+    # leave their USDC balances and the processor's token holdings intact.
+    select_wallet(alice)
+    verify_request(app, "deposit", "-a", "1 ETH", expected=r"^Deposit completed successfully$")
+    private_balance("1")
+    balances("ETH deposit", SUPPLY - DEPOSIT, 0, DEPOSIT - TRANSFER, TRANSFER, 0)
+    select_wallet(alice)
+    verify_request(app, "privatetransfer", "--to", address, "-a", "0.6 ETH",
+                   expected=r"^Private transfer completed successfully$")
+    alice_due = pending()  # Bob's transactions must not affect Alice's refunds.
+    select_wallet(bob)
+    eth_due = pending()  # Registration can leave a fee refund.
+    snapshot("ETH transfer", eth_due, 0)
+
+    for order, wei, units in (
+        (("USDC", "ETH"), 4 * ETH // 10, WITHDRAW),
+        (("ETH", "USDC"), 15 * ETH // 100, 200_003),
+    ):
+        print("Claim order:", " then ".join(order))
+        usdc_due = 0
+        for symbol in ("ETH", "USDC"):
+            select_wallet(bob)
+            args = () if symbol == "ETH" else USDC
+            value = amount(wei, 18) + " ETH" if symbol == "ETH" else amount(units)
+            refund = withdraw(app, address, value, *args)
+            if symbol == "ETH":
+                bob_eth -= wei
+                eth_due += wei
+            else:
+                bob_usdc -= units
+                usdc_due = units
+            eth_due += refund
+            print(f"{symbol} withdrawal refunded {refund} wei")
+            snapshot(f"Withdraw {symbol}", eth_due, usdc_due)
+
+        for symbol in order:
+            select_wallet(bob)
+            if symbol == "USDC":
+                claim(address, processor, usdc_due, token)
+                paid_usdc += usdc_due
+                usdc_due = 0
+            else:
+                claim(address, processor, eth_due)
+                eth_due = 0
+            snapshot(f"Claim {symbol}", eth_due, usdc_due)
+
+
+def main(processor, authenticator, mode=None):
+    if mode not in (None, "--mixed"):
+        raise SystemExit("Unknown token test mode")
     check_chain(processor, authenticator)
     token = deploy_token(processor)
     alice, bob, address, app = setup_wallets(processor, authenticator, token)
@@ -143,16 +219,17 @@ def main(processor, authenticator):
                    expected=r"^Private transfer completed successfully$")
     left = DEPOSIT - TRANSFER
     balances("Transfer", public, 0, left, TRANSFER, 0)
+    if mode == "--mixed":
+        return mixed_claims(processor, token, alice, bob, address, balances)
+
     select_wallet(bob)
     baseline = pending()
-    verify_request(app, "withdraw", *USDC, "--to", address, "-a", amount(WITHDRAW), "-f", "100 wei",
-                   expected=r"^Withdrawal completed successfully,")
+    refund = withdraw(app, address, amount(WITHDRAW), *USDC)
     remaining = TRANSFER - WITHDRAW
     balances("Withdraw", public, 0, left, remaining, WITHDRAW)
     select_wallet(bob)
     refund_balance = pending()
-    if not 0 <= refund_balance - baseline <= 100:
-        raise SystemExit("Unexpected ETH fee refund on USDC withdrawal")
+    check("ETH fee refund on USDC withdrawal", refund_balance, baseline + refund)
     claim(address, processor, WITHDRAW, token)
     check("pending ETH after USDC claim", pending(), refund_balance)
     balances("Claim", public, WITHDRAW, left, remaining, 0)

@@ -98,11 +98,11 @@ def docker(*args, timeout=20, payload=None, step=None):
             timer.join()
     if expired:
         raise RuntimeError(f"Docker {step} timed out after {timeout}s")
-    if payload is not None and proc.returncode == 124:
-        raise RuntimeError("Nova wallet test timed out after 300s")
     if payload is not None:
         # Only the test helper writes here. It never echoes raw wallet output.
         print(stdout.decode().strip(), flush=True)
+        if proc.returncode == 124:
+            raise RuntimeError("Nova wallet test timed out")
     if proc.returncode:
         raise RuntimeError(f"Docker {step} failed (exit {proc.returncode})")
     return stdout.decode().strip()
@@ -189,8 +189,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path, help="directory with the three Nova v0.3.0 release files")
     parser.add_argument("--stop-authority", action="store_true", help="simulate an outage (expect exit 1)")
-    parser.add_argument("--erc20", action="store_true", help="run the six-decimal mock USDC scenario")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--erc20", action="store_true", help="run the six-decimal mock USDC scenario")
+    mode.add_argument("--mixed", action="store_true", help="test ETH and mock USDC claims in both orders")
     args = parser.parse_args()
+    use_token = args.erc20 or args.mixed
+    wallet_timeout = 600 if args.mixed else 300
     project = "nova-smoke-" + secrets.token_hex(6)
 
     def compose(*command, **kwargs):
@@ -216,7 +220,7 @@ def main():
     ENV.pop("DOCKER_CONTEXT", None)
     ENV["DOCKER_HOST"] = endpoint
     config = json.loads(compose("config", "--format", "json"))
-    payload = wallet_payload(args.artifacts, config["services"]["deployer"]["environment"]["PRIVATE_KEY"], args.erc20)
+    payload = wallet_payload(args.artifacts, config["services"]["deployer"]["environment"]["PRIVATE_KEY"], use_token)
     preflight(config, project)
     if has_resources(project):
         raise RuntimeError(f"Compose project {project} already exists")
@@ -244,12 +248,13 @@ def main():
             "nova-test",
             "sh",
             "-ec",
-            'umask 077; tar -xf -; exec timeout 300 python -uB "$@" 2>&1',
+            f'umask 077; tar -xf -; exec timeout {wallet_timeout} python -uB "$@" 2>&1',
             "test",
-            "erc20.py" if args.erc20 else "wallet.py",
+            "erc20.py" if use_token else "wallet.py",
             addresses["PROCESSOR"],
             addresses["TEEAUTHENTICATOR"],
-            timeout=330,
+            *(["--mixed"] if args.mixed else []),
+            timeout=wallet_timeout + 30,
             payload=payload,
         )
         if args.stop_authority:
@@ -262,6 +267,9 @@ def main():
         if has_resources(project):
             raise RuntimeError(f"Resources remain for {project}")
         print(f"Removed {project}", flush=True)
+    if args.mixed:
+        print("PASS: Nova ETH + mock USDC in one app, both claim orders")
+        return
     asset = " mock USDC" if args.erc20 else ""
     print(f"PASS: Nova{asset} deposit -> private transfer -> withdrawal -> claim")
 

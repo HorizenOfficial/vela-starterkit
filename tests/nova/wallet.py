@@ -70,7 +70,7 @@ def cli(command, *args, expected):
 def events(app):
     query = """query($app: BigInt!){
       requestSubmitteds(where:{applicationId:$app}){requestId}
-      requestCompleteds(where:{applicationId:$app}){requestId status errorCode}
+      requestCompleteds(where:{applicationId:$app}){requestId status errorCode applicationFees}
       userEvents(where:{applicationId:$app}){requestId}
     }"""
     reply = post(GRAPH, {"query": query, "variables": {"app": app}})
@@ -100,9 +100,19 @@ def verify_request(app, command, *args, expected):
                 raise SystemExit(f"{command} request failed")
             if any(row["requestId"] == request_id for row in data["userEvents"]):
                 print("RequestCompleted", request_id, "status=0 errorCode=0")
-                return
+                return int(completion["applicationFees"])
         time.sleep(2)
     raise SystemExit("No unique matching submission, completion and user event within 30s")
+
+
+def withdraw(app, address, value, *token_args):
+    # A successful direct request splits its 100 wei budget between the
+    # application fee and the sender's pending ETH, even when withdrawing USDC.
+    fee = verify_request(app, "withdraw", *token_args, "--to", address, "-a", value, "-f", "100 wei",
+                         expected=r"^Withdrawal completed successfully,")
+    if not 0 <= fee <= 100:
+        raise SystemExit("Application fee outside the withdrawal budget")
+    return 100 - fee
 
 
 def select_wallet(settings):
@@ -240,13 +250,10 @@ def main(processor, authenticator):
     select_wallet(bob)
     private_balance("0.6")
     baseline = pending()
-    verify_request(app, "withdraw", "--to", address, "-a", "0.4 ETH", "-f", "100 wei",
-                   expected=r"^Withdrawal completed successfully,")
+    refund = withdraw(app, address, "0.4 ETH")
     private_balance("0.2")
     outstanding = pending()
-    # Unused request fees can also be credited to pending claims.
-    refund = outstanding - baseline - 4 * ETH // 10
-    if not 0 <= refund <= 100:
+    if outstanding != baseline + 4 * ETH // 10 + refund:
         raise SystemExit("Pending claims did not increase by 0.4 ETH plus the fee refund")
     print(f"Pending: {baseline} wei + 0.4 ETH + {refund} wei refunded")
     claim(address, processor, outstanding)
