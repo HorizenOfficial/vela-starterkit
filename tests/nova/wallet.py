@@ -1,4 +1,4 @@
-"""Verify one local Nova deposit from the disposable wallet container."""
+"""Exercise a two-user Nova payment and claim on isolated Anvil."""
 
 import json
 import re
@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from decimal import Decimal
 from http.client import HTTPException
 from pathlib import Path
 
@@ -13,6 +14,8 @@ RPC = "http://chain:8545"
 AUTHORITY = "http://authorityservice:8081"
 GRAPH = "http://subgraph-node:8000/subgraphs/name/hcce"
 ACCOUNT = "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
+ETH = 10**18
+CONF = Path("wallet.conf")
 http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -76,9 +79,9 @@ def submitted(data):
     return {row["requestId"] for row in data["requestSubmitteds"]}
 
 
-def verify_deposit(app):
+def verify_request(app, command, *args, expected):
     previous = submitted(events(app))
-    cli("deposit", "-a", "1 ETH", expected=r"^Deposit completed successfully$")
+    cli(command, *args, expected=expected)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         data = events(app)
@@ -88,14 +91,61 @@ def verify_deposit(app):
             completion = matches[0]
             request_id = completion["requestId"]
             if not re.fullmatch(r"0x[0-9a-fA-F]{64}", request_id):
-                raise SystemExit("Invalid deposit request ID")
+                raise SystemExit(f"Invalid {command} request ID")
             if completion["status"] != 0 or completion["errorCode"] != 0:
-                raise SystemExit("Deposit request failed")
+                raise SystemExit(f"{command} request failed")
             if any(row["requestId"] == request_id for row in data["userEvents"]):
                 print("RequestCompleted", request_id, "status=0 errorCode=0")
                 return
         time.sleep(2)
     raise SystemExit("No unique matching submission, completion and user event within 30s")
+
+
+def select_wallet(settings):
+    CONF.write_text("".join(f"{name}={value}\n" for name, value in settings.items()))
+
+
+def register():
+    cli("registeruser", expected=r"^Public key registered successfully$")
+    cli("getprivatebalance", expected=r"^No ETH balance found |^0(\.0+)? ETH$")
+
+
+def private_balance(amount):
+    cli("getprivatebalance", expected=rf"^{re.escape(amount)} ETH$")
+    print("Verified private balance:", amount, "ETH")
+
+
+def pending():
+    match = cli("getpendingpayments", expected=r"^Pending claims: (\d+(?:\.\d{1,18})?) ETH$")
+    return int(Decimal(match[1]) * ETH)
+
+
+def claim(address, processor, amount):
+    # Only this disposable wallet sends a transaction from address during the claim.
+    start = int(rpc("eth_blockNumber"), 16)
+    before = int(rpc("eth_getBalance", address, hex(start)), 16)
+    cli("claimpendingpayments", expected=r"^Pending payments claimed successfully$")
+    end = int(rpc("eth_blockNumber"), 16)
+    txs = [
+        tx for number in range(start + 1, end + 1)
+        for tx in rpc("eth_getBlockByNumber", hex(number), True)["transactions"]
+        if tx["from"].lower() == address.lower()
+    ]
+    if len(txs) != 1 or txs[0]["to"].lower() != processor.lower():
+        raise SystemExit("Expected one claim transaction to ProcessorEndpoint")
+    receipt = rpc("eth_getTransactionReceipt", txs[0]["hash"])
+    if not receipt or int(receipt["status"], 16) != 1:
+        raise SystemExit("Claim transaction failed")
+    gas = int(receipt["gasUsed"], 16) * int(receipt["effectiveGasPrice"], 16)
+    after = int(rpc("eth_getBalance", address, hex(end)), 16)
+    if after - before + gas != amount or pending() != 0:
+        raise SystemExit("Claim did not settle the exact pending amount")
+    print(f"Verified public credit: {amount} wei before {gas} wei gas, pending: 0")
+    nonce = rpc("eth_getTransactionCount", address, "pending")
+    cli("claimpendingpayments", expected=r"^Nothing to claim for ETH$")
+    if rpc("eth_getTransactionCount", address, "pending") != nonce:
+        raise SystemExit("Empty claim unexpectedly submitted a transaction")
+    print("Verified repeat claim sent no transaction")
 
 
 def main(processor, authenticator):
@@ -112,10 +162,9 @@ def main(processor, authenticator):
         if not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", rpc("eth_getCode", address, "latest")):
             raise SystemExit(f"Missing contract code for {name}")
     wait_for_authority()
-    conf = Path("wallet.conf")
-    conf.write_bytes(Path("wallet.conf.template").read_bytes())
+    CONF.write_bytes(Path("wallet.conf.template").read_bytes())
     key = cli("generatekeys", expected=r"^P521:\s*([0-9a-fA-F]+)$")[1]
-    settings = {
+    alice = {
         "keySecp256k1": Path("test-account").read_text().strip(),
         "keyP521": key,
         "rpcUrl": RPC,
@@ -126,7 +175,7 @@ def main(processor, authenticator):
         "BlockchainPollingInterval": "2",
         "BlockchainPollingTimeout": "80",
     }
-    conf.write_text("".join(f"{name}={value}\n" for name, value in settings.items()))
+    select_wallet(alice)
     cli("getaddress", expected=rf"(?i)^{ACCOUNT}$")
     app = cli(
         "deployapp",
@@ -137,12 +186,40 @@ def main(processor, authenticator):
         expected=r"^Deploy app completed successfully\. ApplicationID: ([1-9][0-9]{0,19})$",
     )[1]
     print("ApplicationID", app)
-    cli("registeruser", expected=r"^Public key registered successfully$")
-    initial = cli("getprivatebalance", expected=r"^No ETH balance found|^0(\.0+)? ETH$")
-    print("Before deposit:", "no previous ETH event" if initial[0].startswith("No") else "0 ETH")
-    verify_deposit(app)
-    cli("getprivatebalance", expected=r"^1(\.0+)? ETH$")
-    print("Verified private balance: 1 ETH")
+    alice["ApplicationID"] = app
+    register()
+
+    keys = cli("generatekeys", expected=r"^P521:\s*([0-9a-fA-F]+)\s+secp:\s*([0-9a-fA-F]+)$")
+    bob = dict(alice, keyP521=keys[1], keySecp256k1=keys[2])
+    select_wallet(bob)
+    address = cli("getaddress", expected=r"^(0x[0-9a-fA-F]{40})$")[1]
+    if address.lower() == ACCOUNT or int(rpc("eth_getBalance", address, "latest"), 16):
+        raise SystemExit("Expected a fresh second wallet")
+    rpc("anvil_setBalance", address, hex(ETH))
+    register()
+
+    select_wallet(alice)
+    verify_request(app, "deposit", "-a", "1 ETH", expected=r"^Deposit completed successfully$")
+    private_balance("1")
+    verify_request(app, "privatetransfer", "--to", address, "-a", "0.6 ETH",
+                   expected=r"^Private transfer completed successfully$")
+    private_balance("0.4")
+    select_wallet(bob)
+    private_balance("0.6")
+    baseline = pending()
+    verify_request(app, "withdraw", "--to", address, "-a", "0.4 ETH", "-f", "100 wei",
+                   expected=r"^Withdrawal completed successfully,")
+    private_balance("0.2")
+    outstanding = pending()
+    # Unused request fees can also be credited to pending claims.
+    refund = outstanding - baseline - 4 * ETH // 10
+    if not 0 <= refund <= 100:
+        raise SystemExit("Pending claims did not increase by 0.4 ETH plus the fee refund")
+    print(f"Pending: {baseline} wei + 0.4 ETH + {refund} wei refunded")
+    claim(address, processor, outstanding)
+    private_balance("0.2")
+    select_wallet(alice)
+    private_balance("0.4")
 
 
 if __name__ == "__main__":

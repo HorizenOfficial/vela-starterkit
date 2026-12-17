@@ -1,6 +1,6 @@
-# Nova deposit smoke test
+# Nova payment integration test
 
-Run this from the Starter Kit root to check the full local payment flow, including the private balance read from the wallet after a deposit.
+Run this from the Starter Kit root to verify a deposit, a private transfer between two wallets, a withdrawal and the final public payout.
 
 ## Before the first run
 
@@ -20,11 +20,22 @@ docker compose --env-file dockerfiles/.env.dev -f dockerfiles/docker-compose.yml
 python tests/nova/run.py ../nova-artifacts
 ```
 
-The test starts a new Compose project using cached images, internal networks and TCP. It publishes no ports and uses no host devices. The wallet runs in a temporary filesystem with the default Anvil account. No personal wallet is needed.
+The test starts a new Compose project using cached images, internal networks and TCP. It publishes no ports and uses no host devices. Wallet files stay in a temporary filesystem. No personal wallet is needed.
 
-The runner reads the deployed contract addresses, verifies Anvil chain 31337 and checks the account and contract code. It deploys the app, registers the user and deposits 1 test ETH into a fresh application. It matches the new request ID with a successful completion and a user event, then checks that the private balance changed from zero to 1 ETH. Nova v0.3.0 can return exit code 0 on failure, so each command must also report the expected result.
+The runner reads the deployed contract addresses and verifies Anvil chain 31337, the default account and contract code. Alice uses the default Anvil account to deploy a fresh app. The runner generates Bob's wallet and funds it locally with 1 test ETH via `anvil_setBalance` for transactions. Both users register with the same app.
 
-A successful run ends with `PASS: Nova deposit` and exit code 0. Startup is limited to 180 seconds and the wallet test to 300 seconds. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
+| Action | Alice's private ETH | Bob's private ETH |
+| --- | ---: | ---: |
+| Alice deposits 1 ETH | 1 | 0 |
+| Alice sends Bob 0.6 ETH | 0.4 | 0.6 |
+| Bob withdraws 0.4 ETH to his own address | 0.4 | 0.2 |
+| Bob claims the pending funds | 0.4 | 0.2 |
+
+For each deposit, transfer and withdrawal, the test matches the new submission ID with a successful completion and a user event. Nova v0.3.0 can exit with code 0 on failure, so each command must also report its expected result.
+
+Bob's pending balance must increase by the withdrawal plus any unused portion of the 100 wei request fee. The test checks the claim receipt and verifies that the public balance increase plus gas equals the entire pending amount, including earlier fee refunds. Pending claims must then be zero. A second claim must report that there is nothing to claim.
+
+A successful run ends with `PASS: Nova deposit -> private transfer -> withdrawal -> claim` and exit code 0. Startup is limited to 180 seconds and the wallet test to 300 seconds. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
 
 ## Check the failure path
 

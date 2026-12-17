@@ -1,4 +1,4 @@
-"""Run a Nova deposit against a fresh local Starter Kit and remove it afterward."""
+"""Test a Nova payment from deposit to claim on a fresh local Starter Kit."""
 
 import argparse
 import hashlib
@@ -252,7 +252,7 @@ def main():
         if has_resources(project):
             raise RuntimeError(f"Resources remain for {project}")
         print(f"Removed {project}", flush=True)
-    print("PASS: Nova deposit")
+    print("PASS: Nova deposit -> private transfer -> withdrawal -> claim")
 
 
 if __name__ == "__main__":
