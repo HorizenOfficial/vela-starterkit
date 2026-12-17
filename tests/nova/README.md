@@ -1,6 +1,6 @@
 # Nova payment integration test
 
-Run these tests from the Starter Kit root to verify deposits, private transfers between two wallets, withdrawals and public payouts. Choose ETH (default), mock USDC (`--erc20`) or both assets in one app (`--mixed`) or two apps (`--multi-app`).
+Run these tests from the Starter Kit root to verify deposits, private transfers between two wallets, withdrawals and public payouts. Choose ETH (default), mock USDC (`--erc20`), both assets in one app (`--mixed`) or two apps with matching (`--multi-app`) or different (`--allowlists`) token permissions.
 
 ## Before the first run
 
@@ -35,7 +35,7 @@ For each deposit, transfer and withdrawal, the test matches the new submission I
 
 Bob's pending balance must increase by the withdrawal plus any unused portion of the 100 wei request fee. The test checks the claim receipt and verifies that the public balance increase plus gas equals the entire pending amount, including earlier fee refunds. Pending claims must then be zero. A second claim must report that there is nothing to claim.
 
-A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for `--multi-app`. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
+A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for either two-app mode. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
 
 ## Run with mock USDC
 
@@ -100,6 +100,23 @@ Alice deploys the same payment app twice on one processor. Alice and Bob registe
 After each operation the test checks both wallets' private balances in both apps. Only the selected app should receive the new payment request. Each app's custody must equal its two private balances for that asset, and their sum must match total custody.
 
 Bob completes all four withdrawals before claiming. Pending claims are shared across applications for a given recipient and asset. With app A selected, Bob claims 1.100003 USDC. The full 0.52 ETH plus fee refunds must still be pending. With app B selected, he claims that ETH. The test verifies both receipts, gas costs, empty retries and the final balances.
+
+## Compare apps with different token permissions
+
+Use the same four files as the mock USDC test.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --allowlists
+```
+
+The processor allows mock USDC and both wallets know its address. Alice deploys A with ETH only and B with ETH and USDC. She first deposits 1 ETH in A and sends Bob 0.6 ETH privately.
+
+1. Alice approves exactly 2.345678 USDC and deposits it into A. This request must reach the app and complete with `FAILED` and `DEPOSIT_FAILED`. A missing approval or a connection error fails the test.
+2. Neither app's state root may change. The failed request must emit no user event. The processor must credit Alice with the entire deposit as pending USDC and the unused part of her 100 wei fee budget as pending ETH. The test matches the refund events to the request ID, recipient, assets and amounts.
+3. Alice claims USDC, checks that her pending ETH is intact, then claims ETH including earlier refunds. She approves the same amount of USDC again and deposits it successfully into B.
+4. The test completes the ETH flows in both apps and the USDC flow in B using the amounts above. Bob receives 0.700002 USDC and 0.52 ETH plus fee refunds before gas. Both apps retain their respective ETH balances. Only B holds USDC (1.645676).
+
+The runner checks both apps' private balances and custody after each step. Each claim receipt is checked and every empty retry must leave the sender's transaction count unchanged.
 
 ## Check the failure path
 

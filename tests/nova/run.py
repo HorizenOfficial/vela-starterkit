@@ -194,11 +194,13 @@ def main():
     mode.add_argument("--erc20", action="store_true", help="run the six-decimal mock USDC scenario")
     mode.add_argument("--mixed", action="store_true", help="test ETH and mock USDC claims in both orders")
     mode.add_argument("--multi-app", action="store_true", help="test ETH and mock USDC across two Nova apps")
+    mode.add_argument("--allowlists", action="store_true", help="compare ETH-only and ETH + USDC apps")
     args = parser.parse_args()
-    use_token = args.erc20 or args.mixed or args.multi_app
+    two_apps = args.multi_app or args.allowlists
+    use_token = args.erc20 or args.mixed or two_apps
     wallet_timeout = 600 if args.mixed else 300
     script = "erc20.py" if use_token else "wallet.py"
-    if args.multi_app:
+    if two_apps:
         wallet_timeout = 900
         script = "multi_app.py"
     project = "nova-smoke-" + secrets.token_hex(6)
@@ -261,6 +263,7 @@ def main():
             addresses["PROCESSOR"],
             addresses["TEEAUTHENTICATOR"],
             *(["--mixed"] if args.mixed else []),
+            *(["--allowlists"] if args.allowlists else []),
             timeout=wallet_timeout + 30,
             payload=payload,
         )
@@ -283,6 +286,9 @@ def main():
             print(message, file=sys.stderr, flush=True)
         else:
             print(f"Removed {project}", flush=True)
+    if args.allowlists:
+        print("PASS: Nova ETH-only app refunded mock USDC and the second app accepted it")
+        return
     if args.multi_app:
         print("PASS: Nova ETH + mock USDC across two apps, isolated balances and combined claims")
         return

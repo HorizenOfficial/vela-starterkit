@@ -5,8 +5,8 @@ import sys
 
 from erc20 import NATIVE, SUPPLY, USDC, amount, calldata, check, deploy_token, read, send
 from wallet import (
-    ACCOUNT, ETH, check_chain, claim, cli, deploy_app, events, pending, register,
-    select_wallet, setup_wallets, submitted, verify_request, withdraw,
+    ACCOUNT, ETH, GRAPH, check_chain, claim, cli, deploy_app, events, pending, post,
+    register, run_wallet, select_wallet, setup_wallets, submitted, verify_request, withdraw,
 )
 
 
@@ -27,10 +27,60 @@ def check_requests(previous, stage, changed_app):
         previous[app] = ids
 
 
-def main(processor, authenticator):
+def rejected_deposit(processor, token, alice, apps, units):
+    """Submit a real, fully approved deposit and verify the app-level failure."""
+    app = apps[0]
+    select_wallet(dict(alice, ApplicationID=app))
+    before = submitted(events(app))
+    eth_before = pending()
+    roots = [read(processor, "applicationStateRoots(uint64)", int(key)) for key in apps]
+    send("approve ETH-only app attempt", token, calldata("approve(address,uint256)", processor, units))
+    check("approved USDC", read(token, "allowance(address,address)", ACCOUNT, processor), units)
+    result = run_wallet("deposit", *USDC, "-a", amount(units), "-f", "100 wei")
+    output = result.stdout + result.stderr
+    if "Deposit failed:" not in output or "Deposit completed successfully" in output:
+        raise SystemExit("Expected the ETH-only app to reject the submitted deposit")
+
+    data = events(app)
+    new = submitted(data) - before
+    check("rejected submissions", len(new), 1)
+    request_id = new.pop()
+    matches = [row for row in data["requestCompleteds"] if row["requestId"] == request_id]
+    check("rejected completions", len(matches), 1)
+    completion = matches[0]
+    # Vela v0.3.0 Structs.sol: RequestResult.FAILED and ErrorCode.DEPOSIT_FAILED.
+    check("deposit failure", (completion["status"], completion["errorCode"]), (1, 5))
+    if any(row["requestId"] == request_id for row in data["userEvents"]):
+        raise SystemExit("Rejected deposit created a user event")
+    check("app state roots", [read(processor, "applicationStateRoots(uint64)", int(key)) for key in apps], roots)
+    fee = read(processor, "minFeePerRequest()")
+    check("rejection fee", int(completion["applicationFees"]), fee)
+    eth_refund = 100 - fee
+    query = """query($app: BigInt!){
+      onChainRefunds(where:{applicationId:$app}){requestId to tokenAddress amount}
+    }"""
+    reply = post(GRAPH, {"query": query, "variables": {"app": app}})
+    if reply.get("errors") or not reply.get("data"):
+        raise SystemExit("Could not read deposit refunds from the subgraph")
+    refunds = sorted((row["to"].lower(), row["tokenAddress"].lower(), int(row["amount"]))
+                     for row in reply["data"]["onChainRefunds"] if row["requestId"] == request_id)
+    expected = [(ACCOUNT, token.lower(), units)]
+    if eth_refund:
+        expected.append((ACCOUNT, NATIVE, eth_refund))
+    check("refund recipients, assets and amounts", refunds, sorted(expected))
+    check("Alice pending ETH", pending(), eth_before + eth_refund)
+    print(f"Rejected {request_id} app={app} status=1 errorCode=5 fee={fee} wei"
+          f" refunds={units} micro-USDC + {eth_refund} wei prior={eth_before} wei")
+    return eth_before + eth_refund
+
+
+def main(processor, authenticator, mode=None):
+    if mode not in (None, "--allowlists"):
+        raise SystemExit("Unknown two-app mode")
+    restricted = mode == "--allowlists"
     check_chain(processor, authenticator)
     token = deploy_token(processor)
-    alice, bob, address, first = setup_wallets(processor, authenticator, token)
+    alice, bob, address, first = setup_wallets(processor, authenticator, token, allow_usdc=not restricted)
     second = deploy_app(alice)
     if first == second:
         raise SystemExit("Expected two distinct ApplicationIDs")
@@ -49,7 +99,7 @@ def main(processor, authenticator):
     paid_usdc = 0
     alice_public = SUPPLY
 
-    def snapshot(stage, changed_app=None):
+    def snapshot(stage, changed_app=None, alice_refund=0):
         check_requests(requests, stage, changed_app)
         for symbol, (contract, decimals, args) in assets.items():
             total = 0
@@ -78,7 +128,8 @@ def main(processor, authenticator):
         check("USDC supply", read(token, "totalSupply()"), SUPPLY)
         check("Bob USDC", read(token, "balanceOf(address)", address), paid_usdc)
         check("processor USDC", read(token, "balanceOf(address)", processor), SUPPLY - alice_public - paid_usdc)
-        check("USDC pending", read(processor, "totalPendingClaims(address)", token), due["USDC"])
+        check("Alice pending USDC", read(processor, "pendingClaims(address,address)", token, ACCOUNT), alice_refund)
+        check("USDC pending", read(processor, "totalPendingClaims(address)", token), due["USDC"] + alice_refund)
         check("USDC allowance", read(token, "allowance(address,address)", ACCOUNT, processor), 0)
 
     # Interleave the apps and use different amounts so a swapped ID cannot pass.
@@ -86,13 +137,28 @@ def main(processor, authenticator):
         (first, "ETH", ETH, 6 * ETH // 10, 4 * ETH // 10),
         (second, "USDC", 2_345_678, 1_234_567, 700_002),
         (second, "ETH", 7 * ETH // 10, 3 * ETH // 10, 12 * ETH // 100),
-        (first, "USDC", 1_234_567, 654_321, 400_001),
     )
+    if not restricted:
+        payments += ((first, "USDC", 1_234_567, 654_321, 400_001),)
     snapshot("Registered")
     for app, symbol, deposit, transfer, _ in payments:
         _, decimals, args = assets[symbol]
         suffix = " ETH" if symbol == "ETH" else ""
         if symbol == "USDC":
+            if restricted:
+                # The processor accepts USDC globally. Only A excludes it.
+                alice_eth = rejected_deposit(processor, token, alice, apps, deposit)
+                alice_public -= deposit
+                snapshot("Rejected USDC", first, alice_refund=deposit)
+                select_wallet(alice)
+                claim(ACCOUNT, processor, deposit, token)
+                alice_public += deposit
+                check("Alice ETH after token refund", pending(), alice_eth)
+                snapshot("Refund USDC")
+                select_wallet(alice)
+                claim(ACCOUNT, processor, alice_eth)
+                snapshot("Refund ETH")
+
             send("approve deposit", token, calldata("approve(address,uint256)", processor, deposit))
             alice_public -= deposit
         select_wallet(dict(alice, ApplicationID=app))

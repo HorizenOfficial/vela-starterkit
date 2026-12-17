@@ -164,7 +164,7 @@ def claim(address, processor, amount, token=None):
             if log["address"].lower() == token.lower() and log["topics"] == topics
         ]
         if payouts != [amount]:
-            raise SystemExit("Expected one exact USDC transfer from the processor to Bob")
+            raise SystemExit("Expected one exact USDC transfer from the processor to the claimant")
         print(f"Verified USDC claim paid {amount} units and charged {gas} wei of gas in ETH")
     else:
         if pending() != 0:
@@ -193,10 +193,10 @@ def check_chain(processor, authenticator):
     wait_for_authority()
 
 
-def deploy_app(alice):
+def deploy_app(alice, *, allow_usdc=True):
     select_wallet(alice)
     cli("getaddress", expected=rf"(?i)^{ACCOUNT}$")
-    options = ["--allowed-tokens", "USDC"] if "token.USDC.address" in alice else []
+    options = ["--allowed-tokens", "USDC"] if allow_usdc and "token.USDC.address" in alice else []
     app = cli(
         "deployapp",
         "--wasm",
@@ -210,7 +210,7 @@ def deploy_app(alice):
     return app
 
 
-def setup_wallets(processor, authenticator, token=None):
+def setup_wallets(processor, authenticator, token=None, *, allow_usdc=True):
     CONF.write_bytes(Path("wallet.conf.template").read_bytes())
     key = cli("generatekeys", expected=r"^P521:\s*([0-9a-fA-F]+)$")[1]
     alice = {
@@ -226,7 +226,7 @@ def setup_wallets(processor, authenticator, token=None):
     }
     if token:
         alice.update({"token.USDC.address": token, "token.USDC.decimals": "6"})
-    app = deploy_app(alice)
+    app = deploy_app(alice, allow_usdc=allow_usdc)
     alice["ApplicationID"] = app
     register()
 
