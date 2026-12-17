@@ -17,6 +17,7 @@ from threading import Timer
 
 HERE = Path(__file__).resolve().parent
 KIT = HERE.parents[1] / "dockerfiles"
+MOCK_SHA256 = "ae98759113e7e4bdbfe664ff59bedca1c3827b350f589d9b72822a1440de7b09"
 SHA256 = {
     "novaw-linux": "41561bcc0164950aa7eee0e8a7e7dfbfe14cd2af519b58a17ec7ab1d063771b9",
     "payment_app.wasm": "a29ce8d49ddc25f002f11690033da389e09df6136a399f69d02ca0aa88ad6769",
@@ -146,7 +147,7 @@ def preflight(config, project):
     )
 
 
-def wallet_payload(directory, account):
+def wallet_payload(directory, account, erc20=False):
     files = {}
     for name, expected in SHA256.items():
         data = (directory / name).read_bytes()
@@ -155,6 +156,13 @@ def wallet_payload(directory, account):
         files[name] = data
     files["test-account"] = account.removeprefix("0x").encode()
     files["wallet.py"] = (HERE / "wallet.py").read_bytes()
+    if erc20:
+        # Use the generated Vela binding as data only. Do not execute Go code.
+        binding = (directory / "MockERC20.go").read_bytes().replace(b"\r\n", b"\n")
+        if hashlib.sha256(binding).hexdigest() != MOCK_SHA256:
+            raise RuntimeError("SHA-256 mismatch for MockERC20.go. Use Vela v0.3.0.")
+        files["mock.hex"] = re.search(rb'Bin: "(0x[0-9a-fA-F]+)"', binding)[1]
+        files["erc20.py"] = (HERE / "erc20.py").read_bytes()
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
         for name, data in files.items():
@@ -181,6 +189,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path, help="directory with the three Nova v0.3.0 release files")
     parser.add_argument("--stop-authority", action="store_true", help="simulate an outage (expect exit 1)")
+    parser.add_argument("--erc20", action="store_true", help="run the six-decimal mock USDC scenario")
     args = parser.parse_args()
     project = "nova-smoke-" + secrets.token_hex(6)
 
@@ -207,7 +216,7 @@ def main():
     ENV.pop("DOCKER_CONTEXT", None)
     ENV["DOCKER_HOST"] = endpoint
     config = json.loads(compose("config", "--format", "json"))
-    payload = wallet_payload(args.artifacts, config["services"]["deployer"]["environment"]["PRIVATE_KEY"])
+    payload = wallet_payload(args.artifacts, config["services"]["deployer"]["environment"]["PRIVATE_KEY"], args.erc20)
     preflight(config, project)
     if has_resources(project):
         raise RuntimeError(f"Compose project {project} already exists")
@@ -235,8 +244,9 @@ def main():
             "nova-test",
             "sh",
             "-ec",
-            'umask 077; tar -xf -; exec timeout 300 python -uB wallet.py "$@" 2>&1',
+            'umask 077; tar -xf -; exec timeout 300 python -uB "$@" 2>&1',
             "test",
+            "erc20.py" if args.erc20 else "wallet.py",
             addresses["PROCESSOR"],
             addresses["TEEAUTHENTICATOR"],
             timeout=330,
@@ -252,7 +262,8 @@ def main():
         if has_resources(project):
             raise RuntimeError(f"Resources remain for {project}")
         print(f"Removed {project}", flush=True)
-    print("PASS: Nova deposit -> private transfer -> withdrawal -> claim")
+    asset = " mock USDC" if args.erc20 else ""
+    print(f"PASS: Nova{asset} deposit -> private transfer -> withdrawal -> claim")
 
 
 if __name__ == "__main__":

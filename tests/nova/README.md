@@ -37,6 +37,30 @@ Bob's pending balance must increase by the withdrawal plus any unused portion of
 
 A successful run ends with `PASS: Nova deposit -> private transfer -> withdrawal -> claim` and exit code 0. Startup is limited to 180 seconds and the wallet test to 300 seconds. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
 
+## Run with mock USDC
+
+Save [MockERC20.go from Vela v0.3.0](https://raw.githubusercontent.com/HorizenOfficial/vela/9263a0424d44fbdf4cb2a77ddfbc353796563f3c/pkg/blockchain/contracts/mockerc20/MockERC20.go) alongside the three Nova artifacts. The runner verifies the SHA-256 digest after normalizing CRLF and reads the deployment bytecode from the binding. No Go or Solidity installation is required.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --erc20
+```
+
+This mode deploys [MockERC20](https://github.com/HorizenOfficial/vela/blob/9263a0424d44fbdf4cb2a77ddfbc353796563f3c/contracts/contracts/mocks/MockERC20.sol) with the symbol USDC and six decimals on the disposable chain. It tests ERC-20 payments only. It does not use a Circle deployment or real funds.
+
+The local admin adds the token to the processor's allowlist and mints 10 USDC to Alice. Both wallets use the deployed address and six decimals. Alice deploys the payment app with `--allowed-tokens USDC`.
+
+The test rejects a deposit with seven decimal places, then tries to deposit 1.234567 USDC with an allowance of only 1.234566. Neither attempt should create a request or move tokens. Alice then approves the exact deposit. All amounts below are in USDC.
+
+| Step | Alice public | Alice private | Bob private | Bob pending | Bob public | App custody |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mint and rejected deposits | 10 | 0 | 0 | 0 | 0 | 0 |
+| Deposit 1.234567 | 8.765433 | 1.234567 | 0 | 0 | 0 | 1.234567 |
+| Transfer 0.654321 | 8.765433 | 0.580246 | 0.654321 | 0 | 0 | 1.234567 |
+| Withdraw 0.400001 | 8.765433 | 0.580246 | 0.254320 | 0.400001 | 0 | 0.834566 |
+| Claim and repeat | 8.765433 | 0.580246 | 0.254320 | 0 | 0.400001 | 0.834566 |
+
+The test compares both wallets' balances with on-chain balances, allowance, custody and pending claims in integer token units. During withdrawal the processor still holds the pending tokens. The claim receipt must show exactly one USDC transfer from the processor to Bob. Only gas is deducted from Bob's ETH and his pending ETH refunds remain available. A repeat USDC claim must send no transaction.
+
 ## Check the failure path
 
 ```sh

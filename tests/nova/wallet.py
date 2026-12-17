@@ -48,14 +48,18 @@ def rpc(method, *params):
     return result["result"]
 
 
-def cli(command, *args, expected):
+def run_wallet(command, *args):
     print("Running", command)
     try:
-        result = subprocess.run(
+        return subprocess.run(
             ["./novaw-linux", command, *args], capture_output=True, text=True, timeout=110
         )
     except subprocess.TimeoutExpired:
         raise SystemExit(f"{command} timed out after 110s") from None
+
+
+def cli(command, *args, expected):
+    result = run_wallet(command, *args)
     # Nova can report errors with exit code zero. Never echo wallet output or keys.
     match = re.search(expected, result.stdout, re.MULTILINE)
     if result.returncode or "Error:" in result.stdout + result.stderr or not match:
@@ -120,11 +124,13 @@ def pending():
     return int(Decimal(match[1]) * ETH)
 
 
-def claim(address, processor, amount):
+def claim(address, processor, amount, token=None):
+    symbol = "USDC" if token else "ETH"
+    args = ("--token", symbol) if token else ()
     # Only this disposable wallet sends a transaction from address during the claim.
     start = int(rpc("eth_blockNumber"), 16)
     before = int(rpc("eth_getBalance", address, hex(start)), 16)
-    cli("claimpendingpayments", expected=r"^Pending payments claimed successfully$")
+    cli("claimpendingpayments", *args, expected=r"^Pending payments claimed successfully$")
     end = int(rpc("eth_blockNumber"), 16)
     txs = [
         tx for number in range(start + 1, end + 1)
@@ -138,17 +144,30 @@ def claim(address, processor, amount):
         raise SystemExit("Claim transaction failed")
     gas = int(receipt["gasUsed"], 16) * int(receipt["effectiveGasPrice"], 16)
     after = int(rpc("eth_getBalance", address, hex(end)), 16)
-    if after - before + gas != amount or pending() != 0:
-        raise SystemExit("Claim did not settle the exact pending amount")
-    print(f"Verified public credit: {amount} wei before {gas} wei gas, pending: 0")
+    if after - before + gas != (0 if token else amount):
+        raise SystemExit("Unexpected ETH balance after claim and gas")
+    if token:
+        transfer = rpc("web3_sha3", "0x" + b"Transfer(address,address,uint256)".hex())
+        topics = [transfer, f"0x{int(processor, 16):064x}", f"0x{int(address, 16):064x}"]
+        payouts = [
+            int(log["data"], 16) for log in receipt["logs"]
+            if log["address"].lower() == token.lower() and log["topics"] == topics
+        ]
+        if payouts != [amount]:
+            raise SystemExit("Expected one exact USDC transfer from the processor to Bob")
+        print(f"Verified USDC claim paid {amount} units and charged {gas} wei of gas in ETH")
+    else:
+        if pending() != 0:
+            raise SystemExit("Claim did not settle the exact pending amount")
+        print(f"Verified public credit: {amount} wei before {gas} wei gas, pending: 0")
     nonce = rpc("eth_getTransactionCount", address, "pending")
-    cli("claimpendingpayments", expected=r"^Nothing to claim for ETH$")
+    cli("claimpendingpayments", *args, expected=rf"^Nothing to claim for {symbol}$")
     if rpc("eth_getTransactionCount", address, "pending") != nonce:
         raise SystemExit("Empty claim unexpectedly submitted a transaction")
     print("Verified repeat claim sent no transaction")
 
 
-def main(processor, authenticator):
+def check_chain(processor, authenticator):
     print("Checking local Anvil and contracts")
     if (
         int(rpc("eth_chainId"), 16) != 31337
@@ -162,6 +181,9 @@ def main(processor, authenticator):
         if not re.fullmatch(r"0x(?:[0-9a-fA-F]{2})+", rpc("eth_getCode", address, "latest")):
             raise SystemExit(f"Missing contract code for {name}")
     wait_for_authority()
+
+
+def setup_wallets(processor, authenticator, token=None):
     CONF.write_bytes(Path("wallet.conf.template").read_bytes())
     key = cli("generatekeys", expected=r"^P521:\s*([0-9a-fA-F]+)$")[1]
     alice = {
@@ -175,6 +197,10 @@ def main(processor, authenticator):
         "BlockchainPollingInterval": "2",
         "BlockchainPollingTimeout": "80",
     }
+    options = []
+    if token:
+        alice.update({"token.USDC.address": token, "token.USDC.decimals": "6"})
+        options = ["--allowed-tokens", "USDC"]
     select_wallet(alice)
     cli("getaddress", expected=rf"(?i)^{ACCOUNT}$")
     app = cli(
@@ -183,6 +209,7 @@ def main(processor, authenticator):
         "./payment_app.wasm",
         "--max-value-fee",
         "100 wei",
+        *options,
         expected=r"^Deploy app completed successfully\. ApplicationID: ([1-9][0-9]{0,19})$",
     )[1]
     print("ApplicationID", app)
@@ -197,6 +224,12 @@ def main(processor, authenticator):
         raise SystemExit("Expected a fresh second wallet")
     rpc("anvil_setBalance", address, hex(ETH))
     register()
+    return alice, bob, address, app
+
+
+def main(processor, authenticator):
+    check_chain(processor, authenticator)
+    alice, bob, address, app = setup_wallets(processor, authenticator)
 
     select_wallet(alice)
     verify_request(app, "deposit", "-a", "1 ETH", expected=r"^Deposit completed successfully$")
