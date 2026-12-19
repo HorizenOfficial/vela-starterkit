@@ -170,11 +170,16 @@ def claim(address, processor, amount, token=None):
         if pending() != 0:
             raise SystemExit("Claim did not settle the exact pending amount")
         print(f"Verified public credit: {amount} wei before {gas} wei gas, pending: 0")
+    empty_claim(address, symbol)
+    print("Verified repeat claim sent no transaction")
+
+
+def empty_claim(address, symbol):
     nonce = rpc("eth_getTransactionCount", address, "pending")
+    args = ("--token", symbol) if symbol == "USDC" else ()
     cli("claimpendingpayments", *args, expected=rf"^Nothing to claim for {symbol}$")
     if rpc("eth_getTransactionCount", address, "pending") != nonce:
         raise SystemExit("Empty claim unexpectedly submitted a transaction")
-    print("Verified repeat claim sent no transaction")
 
 
 def check_chain(processor, authenticator):

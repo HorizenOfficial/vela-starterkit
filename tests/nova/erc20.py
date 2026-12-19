@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from wallet import (
-    ACCOUNT, ETH, check_chain, claim, cli, events, pending, private_balance, rpc, run_wallet,
+    ACCOUNT, ETH, check_chain, claim, cli, empty_claim, events, pending, private_balance, rpc, run_wallet,
     select_wallet, setup_wallets, submitted, verify_request, withdraw,
 )
 
@@ -15,6 +15,7 @@ SUPPLY = 10_000_000
 DEPOSIT = 1_234_567
 TRANSFER = 654_321
 WITHDRAW = 400_001
+TO_BOB = 123_456
 USDC = ("--token", "USDC")
 NATIVE = "0x" + "00" * 20
 
@@ -233,6 +234,24 @@ def main(processor, authenticator, mode=None):
     claim(address, processor, WITHDRAW, token)
     check("pending ETH after USDC claim", pending(), refund_balance)
     balances("Claim", public, WITHDRAW, left, remaining, 0)
+
+    # Alice pays the request fee, but only Bob can claim the withdrawn USDC.
+    select_wallet(alice)
+    alice_due = pending()
+    refund = withdraw(app, address, amount(TO_BOB), *USDC)
+    left -= TO_BOB
+    balances("Alice withdraws to Bob", public, WITHDRAW, left, remaining, TO_BOB)
+    select_wallet(alice)
+    empty_claim(ACCOUNT, "USDC")
+    check("Alice's ETH refund", pending(), alice_due + refund)
+    print("Verified sender cannot claim Bob's USDC and sent no claim transaction")
+    select_wallet(bob)
+    check("Bob's pending ETH before claim", pending(), refund_balance)
+    claim(address, processor, TO_BOB, token)
+    check("Bob's pending ETH after claim", pending(), refund_balance)
+    select_wallet(alice)
+    check("Alice's pending ETH after Bob's claim", pending(), alice_due + refund)
+    balances("Recipient claim", public, WITHDRAW + TO_BOB, left, remaining, 0)
 
 
 if __name__ == "__main__":

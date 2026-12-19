@@ -70,9 +70,13 @@ The test rejects a deposit with seven decimal places, then tries to deposit 1.23
 | Deposit 1.234567 | 8.765433 | 1.234567 | 0 | 0 | 0 | 1.234567 |
 | Transfer 0.654321 | 8.765433 | 0.580246 | 0.654321 | 0 | 0 | 1.234567 |
 | Withdraw 0.400001 | 8.765433 | 0.580246 | 0.254320 | 0.400001 | 0 | 0.834566 |
-| Claim and repeat | 8.765433 | 0.580246 | 0.254320 | 0 | 0.400001 | 0.834566 |
+| Bob claims and retries | 8.765433 | 0.580246 | 0.254320 | 0 | 0.400001 | 0.834566 |
+| Alice withdraws 0.123456 to Bob | 8.765433 | 0.456790 | 0.254320 | 0.123456 | 0.400001 | 0.711110 |
+| Bob claims and retries | 8.765433 | 0.456790 | 0.254320 | 0 | 0.523457 | 0.711110 |
 
 The test compares both wallets' balances with on-chain balances, allowance, custody and pending claims in integer token units. During withdrawal the processor still holds the pending tokens. The claim receipt must show exactly one USDC transfer from the processor to Bob. Only gas is deducted from Bob's ETH and his pending ETH refunds remain available. A repeat USDC claim must send no transaction.
+
+The second withdrawal debits Alice's private balance and names Bob as the recipient. Alice's attempt to claim USDC must report nothing to claim and send no transaction. Only Alice receives the unused part of the 100 wei request fee. Bob claims exactly 0.123456 USDC, and his retry must send no transaction. Neither wallet's pending ETH changes during the claim.
 
 ## Run with ETH and mock USDC in one app
 
