@@ -13,8 +13,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 GUIDE = HERE.parents[1] / "docs" / "4_trigger-contract-app.md"
 VELA = "https://github.com/HorizenOfficial/vela.git"
-# v0.3.0 provides the full-stack suite and the trigger helpers used by the test.
-REVISION = "9263a0424d44fbdf4cb2a77ddfbc353796563f3c"
+# Pin Vela v0.4.0 to match the trigger guide and its vela-common-go dependency.
+REVISION = "8df687892b1e4a4f80f55ed95b8ddf793858f6f3"
 TEST = "TestStarterKitMixerCallback"
 
 

@@ -10,7 +10,7 @@ Use Linux amd64 or WSL with Git, Python 3.9+, Go 1.24.13, a C compiler for CGO, 
 python3 tests/mixer/run.py
 ```
 
-The runner fetches [Vela v0.3.0 at 9263a04](https://github.com/HorizenOfficial/vela/commit/9263a0424d44fbdf4cb2a77ddfbc353796563f3c) into a temporary directory. It places the Go test next to Vela's own trigger tests to reuse their deployment, account and encrypted event helpers. Build products and test state stay outside the Starter Kit checkout. Go and npm may populate their normal caches.
+The runner fetches [Vela v0.4.0 at 8df6878](https://github.com/HorizenOfficial/vela/commit/8df687892b1e4a4f80f55ed95b8ddf793858f6f3) into a temporary directory. The guide and Vela both use `vela-common-go v0.4.0`. The runner places the Go test next to Vela's own trigger tests to reuse their deployment, account and encrypted event helpers. Build products and test state stay outside the Starter Kit checkout. Go and npm may populate their normal caches.
 
 To use an existing Vela clone containing that commit, run `python3 tests/mixer/run.py --vela /path/to/vela`. The runner reads the pinned commit and leaves that clone untouched.
 
