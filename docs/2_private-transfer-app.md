@@ -703,21 +703,32 @@ Fuel values are application-defined. Set them proportional to the computational 
 Return errors via the `Error` field of the result struct. When an error is returned, the Executor marks the request as failed on-chain and refunds the user.
 
 ```go
-// Input validation
 if senderPtr == nil {
-    return ProcessResult{Error: "Sender address is missing"}
+    return types.ProcessResult{Error: "Sender address is missing"}
 }
+```
 
-// Business rule validation
-if currentState.Accounts[senderHex].Balance.Cmp(*amount) < 0 {
-    return ProcessResult{Error: "Insufficient balance for transfer"}
+In the transfer branch of `ProcessRequest`, check the balance of the selected token after validating the transfer amount and resolving `tokenHex`. A direct lookup leaves the account unchanged if the token is missing.
+
+```go
+account := currentState.Accounts[senderHex]
+if account == nil {
+    return types.ProcessResult{Error: "Sender account does not exist"}
 }
+senderBalance := account.Balances[tokenHex]
+if senderBalance == nil || senderBalance.Cmp(*instructions.Transfer.Amount) < 0 {
+    return types.ProcessResult{Error: "Insufficient balance for transfer"}
+}
+```
 
-// Overflow protection
-oldBalance := *account.Balance
-if account.Balance.AddOverflow(*account.Balance, *value) {
-    *account.Balance = oldBalance  // revert
-    return DepositResult{Error: fmt.Sprintf("Overflow while adding amount %s to balance: %s",
+In `DepositFunds`, get or create the token balance after initializing the account. If the addition overflows, restore that balance before returning the error.
+
+```go
+balance := getOrCreateTokenBalance(currentState.Accounts[senderHex], tokenHex)
+oldBalance := *balance
+if balance.AddOverflow(*balance, *value) {
+    *balance = oldBalance
+    return types.DepositResult{Error: fmt.Sprintf("Overflow while adding amount %s to balance: %s",
         value, oldBalance)}
 }
 ```
@@ -764,9 +775,9 @@ To test this app with the local dev environment:
 6. Set wallet keys:
     - `keySecp256k1`: use an Anvil default private key (accounts are pre-funded with 1000 ETH)
     - `keyP521`: generate with `./novaw-linux generatekeys`
-7. Deploy and interact:
+7. Use an account with `DEPLOYER_ROLE` to deploy the app. Then register the wallet and make a deposit.
     ```bash
-    ./novaw-linux deployapp --wasm /absolute/path/to/payment_app.wasm --max-value-fee "100 wei" (Use an account with `DEPLOYER_ROLE`)
+    ./novaw-linux deployapp --wasm /absolute/path/to/payment_app.wasm --max-value-fee "100 wei"
     ./novaw-linux registeruser
     ./novaw-linux getpublicbalance
     ./novaw-linux deposit -a "1 ETH"
