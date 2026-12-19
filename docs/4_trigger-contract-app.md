@@ -1,4 +1,4 @@
-# Building a Trigger-Contract App on Vela (v0.3.0)
+# Building a Trigger-Contract App on Vela (v0.4.0)
 
 This document walks through the implementation of a WASM application that drives an **external trigger contract** — the `TRUSTPROCESS` / `trusted_request` flow. The example is an **anonymous execution pool** ("mixer"): users deposit funds into a shared on-chain pool, then ask the app to perform an arbitrary on-chain call on their behalf. The call is executed by a trigger contract from the *pool's* address (not the user's), and whatever is left unspent is credited back to the user's private balance inside the TEE.
 It shows code snippets in the GO language.
@@ -78,9 +78,9 @@ A standalone trigger app needs only the shared WASM library. (The in-tree `app/t
 ```
 module github.com/yourorg/vela-mixer
 
-go 1.24
+go 1.24.0
 
-require github.com/HorizenOfficial/vela-common-go v0.3.0
+require github.com/HorizenOfficial/vela-common-go v0.4.0
 ```
 
 | Package | Provides |
@@ -93,6 +93,8 @@ require github.com/HorizenOfficial/vela-common-go v0.3.0
 ```makefile
 APP := mixer_app
 
+.PHONY: build production_build
+
 build:
 	tinygo build -o build/$(APP).wasm -target=wasip1 .
 
@@ -100,7 +102,7 @@ production_build:
 	tinygo build -o production_build/$(APP).wasm -opt=s -no-debug -target=wasip1 .
 ```
 
-The target is always `wasi`. The trigger app compiles exactly like any other Vela WASM app — exporting `trusted_request` requires nothing special in the build.
+After adding the Go files from Steps 2–5, run `go mod tidy` in the module directory. Use `make build` for a development build or `make production_build` for an optimized build. Both use TinyGo’s `wasip1` target.
 
 ---
 
@@ -228,7 +230,8 @@ func trusted_request(appId int64, payloadPtr *byte, payloadLen int32,
 
 //export get_memory_stats
 func get_memory_stats() *byte {
-    result := utils.GetAllocatedMemoryStats()
+    mapSize, totalBytes := utils.GetAllocatedMemoryStats()
+    result := types.MemoryStats{MapSize: mapSize, CumulativeMemorySize: totalBytes}
     return types.SerializeAndWriteResult(result)
 }
 
