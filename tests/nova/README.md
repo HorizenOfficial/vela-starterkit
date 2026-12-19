@@ -1,0 +1,142 @@
+# Nova payment integration test
+
+Run these tests from the Starter Kit root to verify deposits, private transfers between two wallets, withdrawals and public payouts. Choose ETH (default), mock USDC (`--erc20`), both assets in one app (`--mixed`) or two apps with matching (`--multi-app`) or different (`--allowlists`) token permissions.
+
+## Before the first run
+
+Use Python 3.9 or later (standard library only), a local Linux amd64 Docker engine and Docker Compose with support for `!reset`. Keep the checked-in `dockerfiles/.env.dev` defaults. The test needs the Starter Kit subnet `10.10.40.0/24` to be free. Run one copy at a time.
+
+Put `novaw-linux`, `payment_app.wasm` and `wallet.conf.template` from [Nova v0.3.0](https://github.com/HorizenOfficial/vela-nova/releases/tag/v0.3.0) in a single directory, shown below as `../nova-artifacts`. The runner checks each file against its SHA-256 digest before starting services.
+
+If the images are missing, preload them once.
+
+```sh
+docker compose --env-file dockerfiles/.env.dev -f dockerfiles/docker-compose.yml -f tests/nova/compose.yaml pull
+```
+
+## Select the Vela images
+
+By default, the runner uses the Starter Kit's Compose configuration. Pass `--vela-version v0.4.0` or `--vela-version v0.3.0` to select the six Vela service images for a single run. This works with all five payment modes. The runner filters shell variables, including `VELA_IMAGE_TAG`, so use the flag even if you set the variable for the image pull.
+
+For example, preload Vela v0.4.0 in a POSIX shell and run the ETH scenario from the Starter Kit root.
+
+```sh
+VELA_IMAGE_TAG=v0.4.0 docker compose --env-file dockerfiles/.env.dev -f dockerfiles/docker-compose.yml -f tests/nova/compose.yaml pull
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0
+```
+
+Use the same Nova v0.3.0 release files for both Vela versions. The runner verifies their pinned checksums. For token scenarios, the MockERC20 binding linked below is identical in Vela v0.3.0 and v0.4.0.
+
+## Run
+
+```sh
+python tests/nova/run.py ../nova-artifacts
+```
+
+The test starts a new Compose project using cached images, internal networks and TCP. It publishes no ports and uses no host devices. Wallet files stay in a temporary filesystem. No personal wallet is needed.
+
+The runner reads the deployed contract addresses and verifies Anvil chain 31337, the default account and contract code. Alice uses the default Anvil account to deploy a fresh app. The runner generates Bob's wallet and funds it locally with 1 test ETH via `anvil_setBalance` for transactions. Both users register with the same app.
+
+| Action | Alice's private ETH | Bob's private ETH |
+| --- | ---: | ---: |
+| Alice deposits 1 ETH | 1 | 0 |
+| Alice sends Bob 0.6 ETH | 0.4 | 0.6 |
+| Bob withdraws 0.4 ETH to his own address | 0.4 | 0.2 |
+| Bob claims the pending funds | 0.4 | 0.2 |
+
+For each deposit, transfer and withdrawal, the test matches the new submission ID with a successful completion and a user event. Nova v0.3.0 can exit with code 0 on failure, so each command must also report its expected result.
+
+Bob's pending balance must increase by the withdrawal plus any unused portion of the 100 wei request fee. The test checks the claim receipt and verifies that the public balance increase plus gas equals the entire pending amount, including earlier fee refunds. Pending claims must then be zero. A second claim must report that there is nothing to claim.
+
+A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for either two-app mode. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
+
+## Run with mock USDC
+
+Save [MockERC20.go from Vela v0.3.0](https://raw.githubusercontent.com/HorizenOfficial/vela/9263a0424d44fbdf4cb2a77ddfbc353796563f3c/pkg/blockchain/contracts/mockerc20/MockERC20.go) alongside the three Nova artifacts. The runner verifies the SHA-256 digest after normalizing CRLF and reads the deployment bytecode from the binding. No Go or Solidity installation is required.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --erc20
+```
+
+This mode deploys [MockERC20](https://github.com/HorizenOfficial/vela/blob/9263a0424d44fbdf4cb2a77ddfbc353796563f3c/contracts/contracts/mocks/MockERC20.sol) with the symbol USDC and six decimals on the disposable chain. It tests ERC-20 payments only. It does not use a Circle deployment or real funds.
+
+The local admin adds the token to the processor's allowlist and mints 10 USDC to Alice. Both wallets use the deployed address and six decimals. Alice deploys the payment app with `--allowed-tokens USDC`.
+
+The test rejects a deposit with seven decimal places, then tries to deposit 1.234567 USDC with an allowance of only 1.234566. Neither attempt should create a request or move tokens. Alice then approves the exact deposit. All amounts below are in USDC.
+
+| Step | Alice public | Alice private | Bob private | Bob pending | Bob public | App custody |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mint and rejected deposits | 10 | 0 | 0 | 0 | 0 | 0 |
+| Deposit 1.234567 | 8.765433 | 1.234567 | 0 | 0 | 0 | 1.234567 |
+| Transfer 0.654321 | 8.765433 | 0.580246 | 0.654321 | 0 | 0 | 1.234567 |
+| Withdraw 0.400001 | 8.765433 | 0.580246 | 0.254320 | 0.400001 | 0 | 0.834566 |
+| Claim and repeat | 8.765433 | 0.580246 | 0.254320 | 0 | 0.400001 | 0.834566 |
+
+The test compares both wallets' balances with on-chain balances, allowance, custody and pending claims in integer token units. During withdrawal the processor still holds the pending tokens. The claim receipt must show exactly one USDC transfer from the processor to Bob. Only gas is deducted from Bob's ETH and his pending ETH refunds remain available. A repeat USDC claim must send no transaction.
+
+## Run with ETH and mock USDC in one app
+
+Use the same four files as the mock USDC test. Run this mode on its own.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --mixed
+```
+
+Alice and Bob keep the same wallets and application ID throughout. After the mock USDC deposit and transfer above, Alice deposits 1 ETH and sends Bob 0.6 ETH privately. The test verifies that both ETH operations leave the USDC balances intact.
+
+Bob withdraws both assets before claiming either. He repeats the sequence with different amounts and reverses the order of the claims. The table shows principal only. For each withdrawal the test adds exactly `100 wei - RequestCompleted.applicationFees` to Bob's pending ETH, including when he withdraws USDC.
+
+| Round | ETH withdrawn | USDC withdrawn | Claim order | Bob's remaining private ETH | Bob's remaining private USDC |
+| --- | ---: | ---: | --- | ---: | ---: |
+| 1 | 0.4 | 0.400001 | USDC, then ETH | 0.2 | 0.254320 |
+| 2 | 0.15 | 0.200003 | ETH, then USDC | 0.05 | 0.054317 |
+
+After each withdrawal and claim, the test checks both wallets' public, private and pending balances and the processor's custody for each asset. The first claim must leave the other payout intact. Every paid claim is immediately retried and the retry must send no transaction. Bob's pending balances must both be zero at the end of each round. Alice retains 0.4 private ETH and 0.580246 private USDC.
+
+## Run with ETH and mock USDC across two apps
+
+Use the same four files as the mock USDC test.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --multi-app
+```
+
+Alice deploys the same payment app twice on one processor. Alice and Bob register the same keys with both application IDs. Both apps use a single six-decimal mock USDC contract. The test alternates between the apps and uses distinct amounts to make a mix-up visible.
+
+| App | Asset | Alice deposits | Alice sends Bob | Bob withdraws | Final app custody |
+| --- | --- | ---: | ---: | ---: | ---: |
+| A | ETH | 1 | 0.6 | 0.4 | 0.6 |
+| B | USDC | 2.345678 | 1.234567 | 0.700002 | 1.645676 |
+| B | ETH | 0.7 | 0.3 | 0.12 | 0.58 |
+| A | USDC | 1.234567 | 0.654321 | 0.400001 | 0.834566 |
+
+After each operation the test checks both wallets' private balances in both apps. Only the selected app should receive the new payment request. Each app's custody must equal its two private balances for that asset, and their sum must match total custody.
+
+Bob completes all four withdrawals before claiming. Pending claims are shared across applications for a given recipient and asset. With app A selected, Bob claims 1.100003 USDC. The full 0.52 ETH plus fee refunds must still be pending. With app B selected, he claims that ETH. The test verifies both receipts, gas costs, empty retries and the final balances.
+
+## Compare apps with different token permissions
+
+Use the same four files as the mock USDC test.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --allowlists
+```
+
+The processor allows mock USDC and both wallets know its address. Alice deploys A with ETH only and B with ETH and USDC. She first deposits 1 ETH in A and sends Bob 0.6 ETH privately.
+
+1. Alice approves exactly 2.345678 USDC and deposits it into A. This request must reach the app and complete with `FAILED` and `DEPOSIT_FAILED`. A missing approval or a connection error fails the test.
+2. Neither app's state root may change. The failed request must emit no user event. The processor must credit Alice with the entire deposit as pending USDC and the unused part of her 100 wei fee budget as pending ETH. The test matches the refund events to the request ID, recipient, assets and amounts.
+3. Alice claims USDC, checks that her pending ETH is intact, then claims ETH including earlier refunds. She approves the same amount of USDC again and deposits it successfully into B.
+4. The test completes the ETH flows in both apps and the USDC flow in B using the amounts above. Bob receives 0.700002 USDC and 0.52 ETH plus fee refunds before gas. Both apps retain their respective ETH balances. Only B holds USDC (1.645676).
+
+The runner checks both apps' private balances and custody after each step. Each claim receipt is checked and every empty retry must leave the sender's transaction count unchanged.
+
+## Check the failure path
+
+```sh
+python tests/nova/run.py ../nova-artifacts --stop-authority
+```
+
+This stops only the test project's authority service. Expect `authorityservice:8081 did not become ready`, cleanup and exit code 1.
+
+If cleanup also fails, the runner reports the project name and cleanup error on stderr and preserves the original failure. A cleanup failure alone also exits with an error. To test these paths without Docker, run `python -m unittest discover -s tests/nova -p test_run.py`.
