@@ -190,6 +190,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path, help="directory with the three Nova v0.3.0 release files")
     parser.add_argument("--stop-authority", action="store_true", help="simulate an outage (expect exit 1)")
+    parser.add_argument(
+        "--vela-version", choices=("v0.3.0", "v0.4.0"),
+        help="Select the Vela Docker images. The default comes from the Starter Kit.",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--erc20", action="store_true", help="run the six-decimal mock USDC scenario")
     mode.add_argument("--mixed", action="store_true", help="test ETH and mock USDC claims in both orders")
@@ -227,6 +231,8 @@ def main():
     # Keep cleanup on this engine even if another shell switches contexts.
     ENV.pop("DOCKER_CONTEXT", None)
     ENV["DOCKER_HOST"] = endpoint
+    if args.vela_version:
+        ENV["VELA_IMAGE_TAG"] = args.vela_version
     config = json.loads(compose("config", "--format", "json"))
     payload = wallet_payload(args.artifacts, config["services"]["deployer"]["environment"]["PRIVATE_KEY"], use_token)
     preflight(config, project)

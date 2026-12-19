@@ -14,6 +14,19 @@ If the images are missing, preload them once.
 docker compose --env-file dockerfiles/.env.dev -f dockerfiles/docker-compose.yml -f tests/nova/compose.yaml pull
 ```
 
+## Select the Vela images
+
+By default, the runner uses the Starter Kit's Compose configuration. Pass `--vela-version v0.4.0` or `--vela-version v0.3.0` to select the six Vela service images for a single run. This works with all five payment modes. The runner filters shell variables, including `VELA_IMAGE_TAG`, so use the flag even if you set the variable for the image pull.
+
+For example, preload Vela v0.4.0 in a POSIX shell and run the ETH scenario from the Starter Kit root.
+
+```sh
+VELA_IMAGE_TAG=v0.4.0 docker compose --env-file dockerfiles/.env.dev -f dockerfiles/docker-compose.yml -f tests/nova/compose.yaml pull
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0
+```
+
+Use the same Nova v0.3.0 release files for both Vela versions. The runner verifies their pinned checksums. For token scenarios, the MockERC20 binding linked below is identical in Vela v0.3.0 and v0.4.0.
+
 ## Run
 
 ```sh

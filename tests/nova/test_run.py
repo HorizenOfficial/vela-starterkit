@@ -1,4 +1,4 @@
-"""Verify failure reporting without starting a Docker project."""
+"""Verify image selection and failure reporting without starting a Docker project."""
 
 import io
 import sys
@@ -55,6 +55,41 @@ class CleanupTests(unittest.TestCase):
         error, _ = self.exercise(cleanup=RuntimeError("down failed"))
         self.assertIn("down failed", str(error))
         self.assertIn("nova-smoke-", str(error))
+
+
+class ImageVersionTests(unittest.TestCase):
+    def configured_tag(self, *args):
+        seen = []
+
+        def docker(*command, step=None, **kwargs):
+            if command[0] == "context":
+                return "unix:///local"
+            self.assertEqual(step, "compose config")
+            seen.append(run.ENV.get("VELA_IMAGE_TAG"))
+            raise RuntimeError("stop before starting services")
+
+        with patch.object(run, "docker", docker), patch.dict(run.ENV), \
+                patch.object(sys, "argv", ["run.py", "artifacts", *args]):
+            with self.assertRaisesRegex(RuntimeError, "stop before starting services"):
+                run.main()
+        return seen
+
+    def test_default_uses_starter_kit_config(self):
+        with patch.dict(run.os.environ, {"VELA_IMAGE_TAG": "latest"}):
+            self.assertEqual(self.configured_tag(), [None])
+
+    def test_explicit_tag_reaches_compose(self):
+        for tag in ("v0.3.0", "v0.4.0"):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.configured_tag("--mixed", "--vela-version", tag), [tag])
+
+    def test_unsupported_tag_stops_before_docker(self):
+        with patch.object(run, "docker") as docker, redirect_stderr(io.StringIO()), \
+                patch.object(sys, "argv", ["run.py", "artifacts", "--vela-version", "latest"]):
+            with self.assertRaises(SystemExit) as exc:
+                run.main()
+        self.assertEqual(exc.exception.code, 2)
+        docker.assert_not_called()
 
 
 if __name__ == "__main__":
