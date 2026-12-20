@@ -40,11 +40,17 @@ The runner reads the deployed contract addresses and verifies Anvil chain 31337,
 | Action | Alice's private ETH | Bob's private ETH |
 | --- | ---: | ---: |
 | Alice deposits 1 ETH | 1 | 0 |
-| Alice sends Bob 0.6 ETH | 0.4 | 0.6 |
+| Alice attempts a transfer with a 101-byte invoice ID | 1 | 0 |
+| Alice sends Bob 0.6 ETH with a 100-byte invoice ID | 0.4 | 0.6 |
 | Bob withdraws 0.4 ETH to his own address | 0.4 | 0.2 |
 | Bob claims the pending funds | 0.4 | 0.2 |
 
 For each deposit, transfer and withdrawal, the test matches the new submission ID with a successful completion and a user event. Nova v0.3.0 can exit with code 0 on failure, so each command must also report its expected result.
+
+The default ETH scenario checks the UTF-8 byte limit on `--invoice-id` with the same sender, recipient and transfer amount in both attempts.
+
+- **101 bytes.** Fifty copies of Cyrillic capital Ya (U+042F) followed by ASCII `A` must produce the invoice length error. Alice's transaction count, the app's submitted requests and both wallets' private, public and pending ETH must stay unchanged.
+- **100 bytes.** The same ID without the final `A` must succeed. The transfer request must have two user events and exactly one app receipt matching the original UTF-8 bytes, sender, native asset, amount and recipient. Alice pays the 100 wei budget plus gas. Her pending ETH increases by 100 wei minus the indexed application fee. Bob's public and pending ETH stay unchanged.
 
 Bob's pending balance must increase by the withdrawal plus any unused portion of the 100 wei request fee. The test checks the claim receipt and verifies that the public balance increase plus gas equals the entire pending amount, including earlier fee refunds. Pending claims must then be zero. A second claim must report that there is nothing to claim.
 

@@ -72,6 +72,7 @@ def events(app):
       requestSubmitteds(where:{applicationId:$app}){requestId}
       requestCompleteds(where:{applicationId:$app}){requestId status errorCode applicationFees}
       userEvents(where:{applicationId:$app}){requestId}
+      appEvents(where:{applicationId:$app}){requestId eventSubType}
     }"""
     reply = post(GRAPH, {"query": query, "variables": {"app": app}})
     if reply.get("errors") or not reply.get("data"):
@@ -83,7 +84,7 @@ def submitted(data):
     return {row["requestId"] for row in data["requestSubmitteds"]}
 
 
-def verify_request(app, command, *args, expected):
+def verify_request(app, command, *args, expected, invoice_receipt=None):
     previous = submitted(events(app))
     cli(command, *args, expected=expected)
     deadline = time.monotonic() + 30
@@ -98,7 +99,12 @@ def verify_request(app, command, *args, expected):
                 raise SystemExit(f"Invalid {command} request ID")
             if completion["status"] != 0 or completion["errorCode"] != 0:
                 raise SystemExit(f"{command} request failed")
-            if any(row["requestId"] == request_id for row in data["userEvents"]):
+            user_events = [row for row in data["userEvents"] if row["requestId"] == request_id]
+            if invoice_receipt is not None:
+                receipts = [row["eventSubType"] for row in data["appEvents"] if row["requestId"] == request_id]
+                if receipts != [invoice_receipt] or len(user_events) != 2:
+                    raise SystemExit("Expected the invoice receipt and both private transfer events")
+            if user_events:
                 print("RequestCompleted", request_id, "status=0 errorCode=0")
                 return int(completion["applicationFees"])
         time.sleep(2)
@@ -134,13 +140,9 @@ def pending():
     return int(Decimal(match[1]) * ETH)
 
 
-def claim(address, processor, amount, token=None):
-    symbol = "USDC" if token else "ETH"
-    args = ("--token", symbol) if token else ()
-    # Only this disposable wallet sends a transaction from address during the claim.
-    start = int(rpc("eth_blockNumber"), 16)
+def transaction_cost(address, processor, start, value):
+    """Check one mined wallet transaction and measure its public ETH delta."""
     before = int(rpc("eth_getBalance", address, hex(start)), 16)
-    cli("claimpendingpayments", *args, expected=r"^Pending payments claimed successfully$")
     end = int(rpc("eth_blockNumber"), 16)
     txs = [
         tx for number in range(start + 1, end + 1)
@@ -148,13 +150,24 @@ def claim(address, processor, amount, token=None):
         if tx["from"].lower() == address.lower()
     ]
     if len(txs) != 1 or txs[0]["to"].lower() != processor.lower():
-        raise SystemExit("Expected one claim transaction to ProcessorEndpoint")
+        raise SystemExit("Expected one wallet transaction to ProcessorEndpoint")
+    if int(txs[0]["value"], 16) != value:
+        raise SystemExit("Unexpected transaction value sent to ProcessorEndpoint")
     receipt = rpc("eth_getTransactionReceipt", txs[0]["hash"])
     if not receipt or int(receipt["status"], 16) != 1:
-        raise SystemExit("Claim transaction failed")
+        raise SystemExit("Wallet transaction failed")
     gas = int(receipt["gasUsed"], 16) * int(receipt["effectiveGasPrice"], 16)
     after = int(rpc("eth_getBalance", address, hex(end)), 16)
-    if after - before + gas != (0 if token else amount):
+    return receipt, gas, after - before
+
+
+def claim(address, processor, amount, token=None):
+    symbol = "USDC" if token else "ETH"
+    args = ("--token", symbol) if token else ()
+    start = int(rpc("eth_blockNumber"), 16)
+    cli("claimpendingpayments", *args, expected=r"^Pending payments claimed successfully$")
+    receipt, gas, delta = transaction_cost(address, processor, start, 0)
+    if delta + gas != (0 if token else amount):
         raise SystemExit("Unexpected ETH balance after claim and gas")
     if token:
         transfer = rpc("web3_sha3", "0x" + b"Transfer(address,address,uint256)".hex())
@@ -246,18 +259,75 @@ def setup_wallets(processor, authenticator, token=None, *, allow_usdc=True):
     return alice, bob, address, app
 
 
+def eth_invoice_receipt(invoice, recipient, amount):
+    # Nova v0.3.0 prefixes the UTF-8 bytes with their uint32 length. The
+    # native asset uses the zero address and the amount is a uint256 in wei.
+    raw = invoice.encode("utf-8")
+    payload = (len(raw).to_bytes(4, "big") + raw + bytes.fromhex(ACCOUNT[2:]) + bytes(20)
+               + amount.to_bytes(32, "big") + bytes.fromhex(recipient[2:]))
+    receipt = rpc("web3_sha3", "0x" + payload.hex())
+    if not isinstance(receipt, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", receipt):
+        raise SystemExit("Invalid ETH invoice receipt from Anvil")
+    return receipt
+
+
+def invoice_transfer(app, processor, alice, bob, address):
+    invoice = "\u042f" * 50  # Cyrillic capital Ya, two UTF-8 bytes per character.
+    oversized = invoice + "A"
+    args = ("--to", address, "-a", "0.6 ETH", "-f", "100 wei", "--invoice-id")
+
+    def balances(wallet, owner, private):
+        select_wallet(wallet)
+        if private == "0":
+            cli("getprivatebalance", expected=r"^No ETH balance found |^0(\.0+)? ETH$")
+        else:
+            private_balance(private)
+        return int(rpc("eth_getBalance", owner, "latest"), 16), pending()
+
+    alice_before = balances(alice, ACCOUNT, "1")
+    bob_before = balances(bob, address, "0")
+    select_wallet(alice)
+    previous = submitted(events(app))
+    nonce = rpc("eth_getTransactionCount", ACCOUNT, "pending")
+    result = run_wallet("privatetransfer", *args, oversized)
+    # The pinned release says "characters" and may exit zero on this error.
+    output = result.stdout + result.stderr
+    if not re.search(r"invoice_id exceeds maximum length of 100 (?:characters|UTF-8 bytes)", output) or (
+        "Private transfer completed successfully" in output
+    ):
+        raise SystemExit("Expected the invoice length error for 101 UTF-8 bytes")
+    if rpc("eth_getTransactionCount", ACCOUNT, "pending") != nonce or submitted(events(app)) != previous:
+        raise SystemExit("Rejected invoice submitted a transaction or request")
+    if balances(bob, address, "0") != bob_before or balances(alice, ACCOUNT, "1") != alice_before:
+        raise SystemExit("Rejected invoice changed public balances or pending ETH")
+    print("Verified 101-byte invoice rejection: no transaction, request, balance change or fee")
+
+    select_wallet(alice)
+    start = int(rpc("eth_blockNumber"), 16)
+    fee = verify_request(
+        app, "privatetransfer", *args, invoice,
+        expected=r"^Private transfer completed successfully$",
+        invoice_receipt=eth_invoice_receipt(invoice, address, 6 * ETH // 10),
+    )
+    _, gas, delta = transaction_cost(ACCOUNT, processor, start, 100)
+    if not 0 <= fee <= 100 or delta != -100 - gas:
+        raise SystemExit("Unexpected invoice transfer fee or ETH debit including gas")
+    public, due = balances(alice, ACCOUNT, "0.4")
+    if (public, due) != (alice_before[0] + delta, alice_before[1] + 100 - fee):
+        raise SystemExit("Unexpected sender balance or pending fee refund")
+    if balances(bob, address, "0.6") != bob_before:
+        raise SystemExit("Invoice transfer changed the recipient's public or pending ETH")
+    print(f"Verified 100-byte invoice receipt: fee={fee} refund={100 - fee} gas={gas} wei")
+
+
 def main(processor, authenticator):
     check_chain(processor, authenticator)
     alice, bob, address, app = setup_wallets(processor, authenticator)
 
     select_wallet(alice)
     verify_request(app, "deposit", "-a", "1 ETH", expected=r"^Deposit completed successfully$")
-    private_balance("1")
-    verify_request(app, "privatetransfer", "--to", address, "-a", "0.6 ETH",
-                   expected=r"^Private transfer completed successfully$")
-    private_balance("0.4")
+    invoice_transfer(app, processor, alice, bob, address)
     select_wallet(bob)
-    private_balance("0.6")
     baseline = pending()
     refund = withdraw(app, address, "0.4 ETH")
     private_balance("0.2")
