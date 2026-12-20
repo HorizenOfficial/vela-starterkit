@@ -199,38 +199,63 @@ The Executor stores your public key (and optional subtype seed) in the applicati
 
 ## Submitting Requests
 
-### Encrypt and Submit
+The [Nova payment app](./2_private-transfer-app.md) uses `PROCESS` for two different operations. A deposit moves a public asset into the app. A private transfer spends a balance already in the app. The outer `tokenAddress` and `assetAmount` describe the **deposit**. They do not select the asset to transfer between users.
+
+### Deposit (Funding Your Account)
+
+Use the deposit, transfer and completion examples in the same TypeScript module. They use the API shared by the [npm package at 0.2.0](https://www.npmjs.com/package/@horizen/vela-common-ts/v/0.2.0) and the [v0.3.0 source](https://github.com/HorizenOfficial/vela-common-ts/blob/v0.3.0/src/blockchain/client.ts). Amounts are in the asset's smallest units. The fee budget is always in wei.
+
+For a deposit alone, send an empty payload. The app credits the sender without executing a transfer. For ERC-20 deposits, both the platform and the app must allow the token. This example assumes a fresh allowance and approves exactly the deposit amount.
 
 ```typescript
-import { RequestType, stringToBytes, ETH_TOKEN, PROTOCOL_VERSION } from "@horizen/vela-common-ts";
+import {
+  ETH_TOKEN, PROTOCOL_VERSION, RequestType, stringToBytes, type VelaClient,
+} from "@horizen/vela-common-ts";
+import { parseUnits, toQuantity } from "ethers";
 
-// 1. Build your payload (application-specific JSON)
-const payload = JSON.stringify({
-  type: "transfer",
-  transfer: {
-    to: "0x1234567890abcdef1234567890abcdef12345678",
-    amount: "0x6f05b59d3b20000",  // 0.5 ETH in hex
-    invoice_id: "INV-2025-001"     // optional tracking ID
+export async function deposit(
+  client: VelaClient, applicationId: bigint, tokenAddress: string,
+  amount: bigint, maxFee: bigint,
+) {
+  if (tokenAddress !== ETH_TOKEN) {
+    const approval = await client.approveToken(tokenAddress, amount);
+    await approval.wait();
   }
-});
+  return client.submitRequestAndWaitForRequestId(
+    PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
+    new Uint8Array(0), tokenAddress, amount, maxFee,
+  );
+}
+```
 
-// 2. Encrypt for TEE (ECDH with TEE's public key)
-const encryptedPayload = await client.encryptForTee(
-  stringToBytes(payload)
-);
+For ETH the SDK sends `amount + maxFee` as the transaction value. For ERC-20 it sends only `maxFee` in ETH and the processor pulls the approved tokens with `transferFrom`.
 
-// 3. Submit on-chain (ETH example)
-const receipt = await client.submitRequestAndWaitForRequestId(
-  PROTOCOL_VERSION,        // protocol version
-  applicationId,           // application ID
-  RequestType.PROCESS,     // request type
-  encryptedPayload,        // encrypted payload
-  ETH_TOKEN,               // token address (0x0 = native ETH)
-  assetAmount,             // asset amount in wei (bigint)
-  maxFee                   // max fee in wei (bigint)
-);
+### Encrypt and Submit
 
-console.log("Request submitted, id:", receipt.requestId);
+Wait for the deposit to [complete successfully](#waiting-for-completion) before spending it. If the sender already has enough private funds, skip the deposit. Both users must have registered their keys in this app.
+
+Put the asset address and amount **inside** the transfer instruction. `toQuantity` converts the bigint into a hexadecimal string for Nova's JSON format. Pass `ETH_TOKEN` and `0n` outside the encrypted payload for both ETH and ERC-20 transfers. Only the fee budget is sent, and no new token approval is needed.
+
+```typescript
+export async function privateTransfer(
+  client: VelaClient, applicationId: bigint, recipient: string,
+  tokenAddress: string, amount: bigint, maxFee: bigint, invoiceId?: string,
+) {
+  const payload = JSON.stringify({
+    type: "transfer",
+    transfer: {
+      to: recipient,
+      tokenAddress,
+      amount: toQuantity(amount),
+      invoice_id: invoiceId,
+    },
+  });
+  const encrypted = await client.encryptForTee(stringToBytes(payload));
+  return client.submitRequestAndWaitForRequestId(
+    PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
+    encrypted, ETH_TOKEN, 0n, maxFee,
+  );
+}
 ```
 
 `encryptForTee()` handles the full encryption flow internally:
@@ -240,28 +265,11 @@ console.log("Request submitted, id:", receipt.requestId);
 4. Derives an AES-256 key via HKDF
 5. Encrypts the payload with AES-256-GCM
 
-For ETH (`tokenAddress === ETH_TOKEN`) the transaction value sent to the contract is `assetAmount + maxFeeValue`. For ERC-20 tokens, the transaction value is only `maxFeeValue` — the asset is pulled via `transferFrom`, so the caller must pre-approve the `ProcessorEndpoint`:
-
-```typescript
-// One-time approval per token (or per session) before ERC-20 submits
-await (await client.approveToken(erc20Address, assetAmount)).wait();
-
-const receipt = await client.submitRequestAndWaitForRequestId(
-  PROTOCOL_VERSION,
-  applicationId,
-  RequestType.PROCESS,
-  encryptedPayload,
-  erc20Address,            // token contract address
-  assetAmount,             // amount to pull via transferFrom
-  maxFee,
-);
-```
-
-Only tokens registered in the on-chain `TokenAllowlist` are accepted.
-
 ### Request Types
 
-```typescript
+The following values are defined by the contracts. The SDK at 0.2.0 exposes the first four values. The v0.3.0 tag also includes `TRUSTPROCESS`.
+
+```text
 enum RequestType {
   DEPLOYAPP = 0,       // deploy a new WASM application
   PROCESS = 1,         // standard request (transfer, withdraw, etc.)
@@ -273,45 +281,53 @@ enum RequestType {
 
 `TRUSTPROCESS` requests show up in `RequestSubmitted` events but cannot be submitted directly: `submitRequest` reverts with `InvalidRequestType`, as it does for `DEPLOYAPP`.
 
-### Deposit (Funding Your Account)
-
-To deposit funds into your application account, submit a `PROCESS` request with a non-zero `assetAmount`:
-
-```typescript
-const receipt = await client.submitRequestAndWaitForRequestId(
-  PROTOCOL_VERSION,
-  applicationId,
-  RequestType.PROCESS,
-  encryptedPayload,      // can be an empty encrypted payload
-  ETH_TOKEN,             // or an ERC-20 address (must be approved first)
-  parseEther("1.0"),     // deposit 1 ETH
-  maxFee
-);
-```
-
-The smart contract takes custody of the asset (native transfer for ETH; `transferFrom` for ERC-20). The WASM application's `deposit()` function credits the user's internal account.
-
 ---
 
 ## Waiting for Completion
 
-After submitting a request, poll for its completion:
+A request ID confirms submission. Wait for a matching `RequestCompleted` event with status `0n` before spending a deposit. The SDK takes the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). If polling times out, check the same request ID again before retrying the payment.
 
 ```typescript
-const result = await client.getRequestCompletedEvent(
-  receipt.requestId,
-  currentBlock,   // fromBlock (latest end of range)
-  deployBlock     // toBlock (earliest end of range)
-);
-
-if (result) {                                     // undefined if not completed yet
-  console.log("Status:", result.status);         // 0n = completed, 1n = failed
-  console.log("Error code:", result.errorCode);  // 0n (ErrorCode.NO_ERROR) if success
-  console.log("Error:", result.errorMessage);     // undefined if success
+export async function waitForSuccess(
+  client: VelaClient, receipt: Awaited<ReturnType<typeof deposit>>,
+) {
+  const { requestId, transactionReceipt } = receipt;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    const result = await client.getRequestCompletedEvent(
+      requestId, undefined, transactionReceipt.blockNumber,
+    );
+    if (result) {
+      if (result.status !== 0n) {
+        throw new Error(`Request ${requestId} failed (${result.errorCode}): ${result.errorMessage}`);
+      }
+      return result;
+    }
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+  throw new Error(`Still waiting for request ${requestId}`);
 }
 ```
 
-> Note: `fromBlock` is the upper bound and `toBlock` is the lower bound of the block range to search.
+For example, deposit 1.234567 USDC and pay 0.654321 USDC using a six-decimal test token. With initially empty accounts, the sender ends up with 0.580246 private USDC and the recipient with 0.654321.
+
+```typescript
+export async function payWithTestUsdc(
+  client: VelaClient, applicationId: bigint, recipient: string,
+  usdcAddress: string, maxFee: bigint,
+) {
+  const funding = await deposit(
+    client, applicationId, usdcAddress, parseUnits("1.234567", 6), maxFee,
+  );
+  await waitForSuccess(client, funding);
+
+  const payment = await privateTransfer(
+    client, applicationId, recipient, usdcAddress, parseUnits("0.654321", 6), maxFee, "INV-2025-001",
+  );
+  return waitForSuccess(client, payment);
+}
+```
+
+For ETH, pass `ETH_TOKEN` to both functions and use `parseEther` from ethers, for example `parseEther("1")` for the deposit and `parseEther("0.6")` for the payment.
 
 Several requests of the same application can be settled in a single transaction (batch execution). Each request still gets its own `RequestCompleted`, `UserEvent`, `AppEvent`, `Refund` and `Withdrawal` events, so lookups by `requestId` work as usual — but do not assume one completed request per transaction or per block. Trigger requests, deploys and requests of apps with a trigger contract are always settled one per transaction.
 
@@ -319,7 +335,7 @@ Requests are also not processed in global submission order: each application has
 
 ### Error Codes
 
-`ErrorCode` mirrors the contracts' `Structs.ErrorCode`. `RequestResult.errorCode` is a `bigint` and the subgraph's `errorCode` is a `number`; compare with e.g. `Number(result.errorCode) === ErrorCode.WRONG_KEY_SENT`.
+`ErrorCode` mirrors the contracts' `Structs.ErrorCode`. When present, `RequestResult.errorCode` is a `bigint` and the subgraph's `errorCode` is a `number`; compare with e.g. `Number(result.errorCode) === ErrorCode.WRONG_KEY_SENT`.
 
 ```typescript
 enum ErrorCode {
@@ -671,7 +687,7 @@ import {
 | `encryptForTee(data)` | Encrypt data for the TEE using ECDH |
 | `getTeePublicKey()` | Get the TEE's P-521 public key from the contract |
 | `getSignerKeyPair()` | Derive the user's P-521 key pair from their wallet |
-| `getRequestCompletedEvent(requestId, fromBlock, toBlock)` | Query for PROCESS/DEANONYMIZATION/ASSOCIATEKEY/TRUSTPROCESS completion (returns `RequestResult`, whose `errorCode` is `0n` on success) |
+| `getRequestCompletedEvent(requestId, fromBlock, toBlock)` | Query for PROCESS/DEANONYMIZATION/ASSOCIATEKEY/TRUSTPROCESS completion (returns `RequestResult`, whose `status` is `0n` on success) |
 | `getDeployRequestCompletedEvent(applicationId?, requestId?, fromBlock, toBlock)` | Query for DEPLOYAPP completion |
 | `getCurrentUserEvents(fromBlock, toBlock, applicationId, requestId, eventSubType, filter, stopAtFirst)` | Get and decrypt per-user `UserEvent`s. `eventSubType` is a `bytes32` hex (use `ethers.encodeBytes32String`). |
 | `getAppEvents(fromBlock, toBlock, applicationId, requestId?, eventSubType?)` | Get plaintext application-level `AppEvent`s |
