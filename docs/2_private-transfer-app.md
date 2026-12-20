@@ -72,13 +72,21 @@ Common WASM types (`Address`, `Uint256`, `PlainEvent`, `Withdrawal`, result stru
 
 ### Makefile
 
-```makefile
-# Development build (with debug symbols)
-tinygo build -o build/payment_app.wasm -target=wasi .
+Save this as `Makefile` next to `main.go`. Use a tab at the start of each recipe line.
 
-# Production build (optimized, no debug symbols)
-tinygo build -o production_build/payment_app.wasm -opt=s -no-debug -target=wasi .
+```makefile
+.PHONY: build production_build
+
+build:
+	mkdir -p build
+	tinygo build -o build/payment_app.wasm -target=wasi .
+
+production_build:
+	mkdir -p production_build
+	tinygo build -o production_build/payment_app.wasm -opt=s -no-debug -target=wasi .
 ```
+
+Run `make build` for a development build with debug symbols or `make production_build` for an optimized build without them. Both targets rebuild the module even when their output directories already exist.
 
 The target is always `wasi`. TinyGo compiles your Go code to a WebAssembly module that the Executor loads and runs inside the enclave.
 
@@ -382,7 +390,7 @@ func ProcessRequest(senderPtr *types.Address, requestType int32, payloadJSON, st
 
 #### Transfer
 
-Moves funds between two accounts within the app, for a specific token. Both sender and recipient receive encrypted events. Transfers support an optional `InvoiceID` field (max 100 characters) for payment tracking and an optional `TokenAddress` (defaults to ETH `0x0`).
+Moves funds between two accounts within the app, for a specific token. Both sender and recipient receive encrypted events. Transfers support an optional `InvoiceID` field (up to 100 UTF-8 bytes) for payment tracking and an optional `TokenAddress` (defaults to ETH `0x0`).
 
 ```go
 case "transfer":
@@ -593,7 +601,11 @@ Here are the payload formats your app defines:
   }
 }
 ```
-The `tokenAddress` field is optional and defaults to ETH (`0x0`) if omitted; for an ERC-20 transfer, set it to the token contract address (must be in the app's `AllowedTokens`). The `invoice_id` field is optional (max 100 characters): it is included in both sender and recipient events for payment tracking, and also triggers emission of a plaintext `AppEvent` whose indexed `eventSubType` is a Keccak256 receipt over `(len(invoice_id) || invoice_id || sender || tokenAddress || amount || recipient)` — a public, verifiable proof that the transfer happened, without revealing balances.
+Omitting `tokenAddress` selects ETH (`0x0`). For an ERC-20 transfer, set it to the token contract address listed in the app's `AllowedTokens`.
+
+The optional `invoice_id` can contain up to 100 UTF-8 bytes. For example, 50 copies of `é` (U+00E9) use exactly 100 bytes. Adding one ASCII character exceeds the limit.
+
+A nonempty `invoice_id` appears in both sender and recipient events for payment tracking. It also triggers a plaintext `AppEvent` whose indexed `eventSubType` is a Keccak256 receipt over `(len(invoice_id) || invoice_id || sender || tokenAddress || amount || recipient)`. This receipt lets others verify the transfer without revealing balances.
 
 **Withdrawal:**
 ```json
