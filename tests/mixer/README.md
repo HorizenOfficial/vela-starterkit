@@ -1,6 +1,6 @@
-# Mixer callback integration test
+# Deploy the Mixer with Nova and test its callbacks
 
-This test compiles the Go and Solidity examples in the [trigger guide](../../docs/4_trigger-contract-app.md) and runs them with Vela's Manager, Executor, WASM runtime and ProcessorEndpoint on an in-memory Ethereum chain. No wallet configuration, live RPC endpoint, Docker services or test funds are required.
+This test compiles the Go and Solidity examples in the [trigger guide](../../docs/4_trigger-contract-app.md). It runs Nova's wallet code in the test process and uses Vela's Manager, Executor, WASM runtime and ProcessorEndpoint on an in-memory Ethereum chain. No existing wallet, live RPC endpoint, Docker services or test funds are required.
 
 ## Run from the Starter Kit root
 
@@ -10,13 +10,25 @@ Use Linux amd64 or WSL with Git, Python 3.9+, Go 1.24.13, a C compiler for CGO, 
 python3 tests/mixer/run.py
 ```
 
-The runner fetches [Vela v0.4.0 at 8df6878](https://github.com/HorizenOfficial/vela/commit/8df687892b1e4a4f80f55ed95b8ddf793858f6f3) into a temporary directory. The guide and Vela both use `vela-common-go v0.4.0`. The runner places the Go test next to Vela's own trigger tests to reuse their deployment, account and encrypted event helpers. Build products and test state stay outside the Starter Kit checkout. Go and npm may populate their normal caches.
+The runner fetches [Vela v0.4.0 at `8df6878`](https://github.com/HorizenOfficial/vela/commit/8df687892b1e4a4f80f55ed95b8ddf793858f6f3) and [Nova at `b4aefc9`](https://github.com/HorizenOfficial/vela-nova/commit/b4aefc99bddffd46168ac8410f48d0ab6f1ac84a) into a temporary directory. The pinned Nova revision supports `deployapp --trigger`. The guide and Vela both use `vela-common-go v0.4.0`.
 
-To use an existing Vela clone containing that commit, run `python3 tests/mixer/run.py --vela /path/to/vela`. The runner reads the pinned commit and leaves that clone untouched.
+To read either or both revisions from existing Git clones, supply the corresponding paths. The current branch and uncommitted changes in those clones do not affect the test.
 
-## What must happen
+```sh
+python3 tests/mixer/run.py --vela /path/to/vela --nova /path/to/vela-nova
+```
 
-Each case starts with a fresh deployment, a registered account and a deposit of 10,000 wei. The Mixer locks 100 wei and sends them to the trigger. All amounts in the table are in wei.
+The runner builds the guide separately, then creates a temporary Go workspace for Vela, Nova's wallet and its WASM module. It places the test alongside Vela's trigger tests to reuse their account and encrypted event helpers. Build products, a fresh wallet configuration and test state stay outside the Starter Kit checkout. Go and npm may populate their normal caches.
+
+## Deployment
+
+Each case deploys `MixerTrigger` and passes its address to Nova twice. The `--trigger` flag registers the contract with ProcessorEndpoint. The `triggerContract` field in `--deploy-payload` tells the Mixer which contract can send callbacks.
+
+The test uses the wallet's flag parser and calls `DeployAppCommand.Exec` directly so a confirmation timeout fails the test even if Nova saved the application ID. It checks the ID in the temporary wallet configuration, waits for application state and verifies both directions of the on-chain application and trigger mapping.
+
+## Payments and recovery
+
+The first three cases each deposit 10,000 wei and lock 100 wei. All amounts in the table are in wei.
 
 | Target | Outcome | Recipient increase | Refund | Private balance | App custody |
 |---|---|---:|---:|---:|---:|
@@ -26,6 +38,12 @@ Each case starts with a fresh deployment, a registered account and a deposit of 
 
 The [receiver](Receiver.sol) accepts an empty call and rejects nonempty calldata. A target revert must still complete the trusted callback and restore the entire locked amount.
 
-The test waits for `TRUSTPROCESS`, links it to the preceding state root and matches the encrypted outcome to the original lock ID. It checks the owner's reported balance against on-chain custody, verifies the recipient's balance change and requires the trigger to retain zero ETH. Each case must have exactly one callback, no further app events or withdrawals and an empty trigger queue.
+The fourth case makes one deposit of 100 wei and reuses the same application and account for three payments.
 
-The command exits with a nonzero status on a build or test failure, a missing scenario or a change to the expected snippet structure. A successful run ends with `PASS: Mixer payment, partial refund and target revert`.
+1. The receiver rejects 100 wei. The callback restores all 100 wei.
+2. The receiver accepts 60 wei and returns 40 wei. Only 40 wei remain available.
+3. An ordinary account receives those last 40 wei. Both the private balance and app custody reach zero.
+
+For every payment, the test finds the trigger's new `RequestSubmitted` event for that application, waits for the corresponding `TRUSTPROCESS` callback and matches the decrypted outcome to the lock ID. It checks consecutive state roots, the recipient's balance change and the owner's balance against on-chain custody. Each payment must produce exactly one callback, no further app events or withdrawals, zero ETH on the trigger and an empty queue.
+
+The runner fails on a build or test error, a missing scenario or a change to the expected snippet structure. A successful run ends with `PASS: Nova deployment, Mixer payment, partial refund, revert and recovery`.

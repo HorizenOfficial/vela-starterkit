@@ -1,4 +1,4 @@
-"""Build the Starter Kit Mixer tutorial and run it on Vela's simulated chain."""
+"""Deploy the guide's Mixer with Nova and test its callbacks on Vela's simulated chain."""
 
 import argparse
 import json
@@ -13,8 +13,9 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 GUIDE = HERE.parents[1] / "docs" / "4_trigger-contract-app.md"
 VELA = "https://github.com/HorizenOfficial/vela.git"
-# Pin Vela v0.4.0 to match the trigger guide and its vela-common-go dependency.
-REVISION = "8df687892b1e4a4f80f55ed95b8ddf793858f6f3"
+VELA_REVISION = "8df687892b1e4a4f80f55ed95b8ddf793858f6f3"  # v0.4.0
+NOVA = "https://github.com/HorizenOfficial/vela-nova.git"
+NOVA_REVISION = "b4aefc99bddffd46168ac8410f48d0ab6f1ac84a"  # deployapp --trigger
 TEST = "TestStarterKitMixerCallback"
 
 
@@ -42,7 +43,8 @@ def extract_examples(work):
 
 def check_callbacks(chain, env):
     # go test exits successfully even when its filter matches no tests.
-    expected = {f"{TEST}/{name}" for name in ("payment", "partial_refund", "target_revert")}
+    scenarios = ("payment", "partial_refund", "target_revert", "recovery")
+    expected = {f"{TEST}/{name}" for name in scenarios}
     result = subprocess.run(
         ["go", "test", "-json", "-mod=readonly", "-count=1", "-timeout=8m",
          "-run", f"^{TEST}$", "./tests/system"],
@@ -56,7 +58,7 @@ def check_callbacks(chain, env):
             expected.discard(name)
         if result.returncode:
             print(output, end="")
-        elif name and "Mixer: received=" in output:
+        elif name and "Mixer: " in output:
             print(name.split("/")[-1], output.split("Mixer: ")[-1].strip())
     if result.returncode:
         raise SystemExit(result.returncode)
@@ -64,17 +66,21 @@ def check_callbacks(chain, env):
         raise SystemExit(f"Missing passing subtests: {sorted(expected)}")
 
 
-def run(work, source):
+def run(work, vela_source, nova_source):
     env = dict(os.environ, GOWORK="off", CGO_ENABLED="1")
 
     def command(*args, cwd=work):
         subprocess.run(args, cwd=cwd, env=env, check=True)
 
+    def checkout(dest, source, revision):
+        command("git", "init", "-q", str(dest))
+        command("git", "fetch", "-q", "--depth=1", "--no-tags", source, revision, cwd=dest)
+        command("git", "checkout", "-q", "--detach", revision, cwd=dest)
+
     extract_examples(work)
     chain = work / "chain"
-    command("git", "init", "-q", str(chain))
-    command("git", "fetch", "-q", "--depth=1", "--no-tags", source, REVISION, cwd=chain)
-    command("git", "checkout", "-q", "--detach", REVISION, cwd=chain)
+    checkout(chain, vela_source, VELA_REVISION)
+    checkout(work / "nova", nova_source, NOVA_REVISION)
 
     guest = work / "guest"
     command("go", "mod", "tidy", cwd=guest)
@@ -88,6 +94,10 @@ def run(work, source):
             "--base-path", ".", "--include-path", "node_modules", "-o", "bin",
             "MixerTrigger.sol", "Receiver.sol")
 
+    # The wallet imports Nova's payment module. Keep both checkouts' go.mod
+    # files intact and build the guide above outside this test workspace.
+    command("go", "work", "init", "./chain", "./nova/wallet", "./nova/runtime/wasm-go")
+    env["GOWORK"] = str(work / "go.work")
     test = "mixer_callback_test.go"
     shutil.copyfile(HERE / test, chain / "tests" / "system" / test)
     env["MIXER_FIXTURES"] = str(work)
@@ -97,7 +107,9 @@ def run(work, source):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vela", type=Path, help="Local Vela Git clone containing the pinned revision")
+    parser.add_argument("--nova", type=Path, help="Local Nova Git clone containing the pinned revision")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="starterkit-mixer-") as tmp:
-        run(Path(tmp), str(args.vela.resolve(strict=True)) if args.vela else VELA)
-    print("PASS: Mixer payment, partial refund and target revert")
+        run(Path(tmp).resolve(), args.vela.resolve(strict=True) if args.vela else VELA,
+            args.nova.resolve(strict=True) if args.nova else NOVA)
+    print("PASS: Nova deployment, Mixer payment, partial refund, revert and recovery")
