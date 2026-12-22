@@ -1,5 +1,6 @@
 """Verify Nova balance and transaction reports on the isolated Starter Kit chain."""
 
+import base64
 import json
 import re
 import sys
@@ -23,7 +24,37 @@ def authorize(processor, app, auditor):
     check("registered authority", read(registry, allowed, int(app), auditor), 1)
 
 
-def report(app, auditor, kind, *args):
+def check_encrypted_copy(app, auditor, request, report_id, expected):
+    """Compare decryptreport output with the default download of the same request."""
+    path = Path(request + ".enc.json")
+    if path.exists():
+        raise SystemExit("Encrypted report destination already exists")
+    cli("downloadreport", "--report-id", report_id, "--decrypt=false", "--dest", str(path),
+        expected=rf"^Report saved to {re.escape(str(path))}$")
+    original = path.read_bytes()
+    envelope = json.loads(original)
+    check("encrypted report fields", set(envelope), {"applicationId", "reportId", "authority", "encryptedReport"})
+    check("encrypted application ID", envelope["applicationId"], app)
+    check("encrypted report ID", envelope["reportId"], request)
+    check("encrypted authority", envelope["authority"].lower(), auditor.lower())
+    if not base64.b64decode(envelope["encryptedReport"], validate=True):
+        raise SystemExit("Missing encrypted report data")
+
+    # The envelope uses 0x-prefixed IDs, while the CLI prints plain hex.
+    hex_id = re.escape(request[2:])
+    match = cli(
+        "decryptreport", "--path", str(path),
+        expected=(rf"^Application Id: {app}\nReport Id: (?:0x)?{hex_id}\n"
+                  rf"Request Id: (?:0x)?{hex_id}\nReport Data: (.+)$"),
+    )
+    if json.loads(match[1]) != expected:
+        raise SystemExit("Manual decryption differs from the default download")
+    if path.read_bytes() != original:
+        raise SystemExit("decryptreport modified the encrypted file")
+    print("Verified encrypted file, separate decryption and unchanged ciphertext")
+
+
+def report(app, auditor, kind, *args, encrypted_copy=False):
     before = submitted(events(app))
     match = cli(
         "requestreport", "--report-type", kind, *args,
@@ -56,6 +87,9 @@ def report(app, auditor, kind, *args):
     check("application ID", payload["applicationId"], app)
     check("request ID", payload["requestId"], request)
     check("authority", payload["authority"].lower(), auditor.lower())
+    if encrypted_copy:
+        check_encrypted_copy(app, auditor, request, report_id, payload["reportData"])
+        check("downloads submitted no requests", submitted(events(app)), before | {request})
     print("Verified", kind, request, "status=0 errorCode=0")
     return payload["reportData"]
 
@@ -120,11 +154,12 @@ def main(processor, authenticator):
     custody(sum(balances.values()))
     print(f"Verified private balances and custody: {sum(balances.values())} wei, withdrawal refund: {refund} wei")
     select_wallet(auditor_wallet)
-    snapshot = report(app, auditor, "balances")
+    snapshot = report(app, auditor, "balances", encrypted_copy=True)
     check_balances(snapshot, balances)
 
     def history(owner, *options):
-        data = report(app, auditor, "tx_history", "--address", owner, *options)
+        data = report(app, auditor, "tx_history", "--address", owner, *options,
+                      encrypted_copy=not options and owner == a)
         check("history owner", data["address"], owner)
         check_eth(data["balances"], balances[owner])
         print("History", "Alice" if owner == a else "Bob", *options,

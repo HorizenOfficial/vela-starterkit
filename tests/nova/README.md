@@ -72,6 +72,8 @@ This ETH scenario uses the three pinned Nova release files. It registers a third
 
 For each of the nine reports, match the wallet's report ID to a new submission and a successful completion in the subgraph. Download and decrypt the report with the auditor's wallet, then check the application ID, request ID and authority address. The test covers both the raw hex ID and the ID prefixed by the application number.
 
+For the first balance report and Alice's unfiltered history, fetch the same report again with `--decrypt=false`. Check the encrypted envelope and run `decryptreport --path` with the auditor's wallet. The decoded JSON must match the default download, including the invoice ID in Alice's history. The encrypted file must remain byte-for-byte unchanged, with no new request submitted.
+
 ## Run with mock USDC
 
 Save [MockERC20.go from Vela v0.3.0](https://raw.githubusercontent.com/HorizenOfficial/vela/9263a0424d44fbdf4cb2a77ddfbc353796563f3c/pkg/blockchain/contracts/mockerc20/MockERC20.go) alongside the three Nova artifacts. The runner verifies the SHA-256 digest after normalizing CRLF and reads the deployment bytecode from the binding. No Go or Solidity installation is required.
