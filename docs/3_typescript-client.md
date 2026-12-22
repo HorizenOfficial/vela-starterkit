@@ -360,20 +360,22 @@ enum ErrorCode {
 
 ## Decrypting Events
 
-Events are the primary way the application communicates results back to users. Each event is encrypted with the target user's P-521 public key; only the intended recipient can decrypt it.
+Each `UserEvent` is encrypted for its recipient. In [Nova](./2_private-transfer-app.md), the event type (for example, `deposit` or `transfer_received`) is inside the encrypted JSON. The indexed `eventSubType` is a separate `bytes32` value. It is zero for a user who registered only a public key. If the user also registered a subtype seed, the Executor derives an opaque value from it.
+
+The following examples query one completed request and filter by `type` after decryption. Set `depositRequestId` to the `requestId` returned by `deposit` and `transferRequestId` to the one returned by `privateTransfer`. Both examples work with either registration method.
 
 ### Option A: Direct Contract Query
 
 ```typescript
-import { encodeBytes32String } from "ethers";
+import { bytesToString } from "@horizen/vela-common-ts";
 
 const events = await client.getCurrentUserEvents(
   currentBlock,                        // fromBlock (upper bound)
   deployBlock,                         // toBlock (lower bound)
   applicationId,
-  undefined,                           // requestId filter (or undefined)
-  encodeBytes32String("deposit"),      // eventSubType — must be a bytes32 hex (or undefined for all)
-  (data) => true,                      // filter function on decrypted payload
+  depositRequestId,                    // use the depositor's client
+  undefined,                           // any eventSubType
+  data => JSON.parse(bytesToString(data)).type === "deposit",
   false                                // stopAtFirst
 );
 
@@ -384,8 +386,6 @@ for (const eventBytes of events) {
 }
 ```
 
-> `eventSubType` in both the contract events (`UserEvent` / `AppEvent`) and the subgraph is an indexed `bytes32`. Pass a bytes32 hex string when querying — `ethers.encodeBytes32String(label)` packs a short ASCII label; use `ethers.decodeBytes32String(hex)` to read one back.
-
 The client internally:
 1. Queries `UserEvent` logs from the `ProcessorEndpoint` contract
 2. Attempts to decrypt each event with the user's private key
@@ -394,7 +394,7 @@ The client internally:
 
 ### Option B: Subgraph Query (Recommended for Production)
 
-For better performance and pagination, use the subgraph client:
+Use the recipient's client and the transfer request ID. The subgraph helper accepts an empty array to omit the subtype filter. It applies the result limit after decryption and filtering.
 
 ```typescript
 import {
@@ -420,18 +420,15 @@ const teePublicKey = await importPublicKeyFromHex(teePublicKeyHex);
 // Get user's private key
 const keyPair = await client.getSignerKeyPair();
 
-// Fetch and decrypt events — eventSubType must be a bytes32 hex
-import { encodeBytes32String } from "ethers";
-
 const events = await fetchAndDecryptUserEvents(
   subgraph,
   teePublicKey,
   keyPair.privateKey,
   applicationId,
-  undefined,                                 // requestId filter (or undefined)
-  encodeBytes32String("transfer_received"),  // eventSubType filter (bytes32 hex, or string[])
-  10,                                        // limit (0 = no limit)
-  (data) => true                             // optional filter on decrypted payload
+  transferRequestId,
+  [],     // any eventSubType
+  10,     // limit (0 = no limit)
+  data => JSON.parse(bytesToString(data)).type === "transfer_received"
 );
 
 for (const eventBytes of events) {
@@ -562,15 +559,17 @@ const receipt = await client.submitDeployRequestWithTriggerAndWaitForRequestId(
 
 ## Application-level (Plaintext) Events
 
-Some apps emit non-encrypted, app-wide `AppEvent`s alongside per-user `UserEvent`s. These are queried separately:
+Some apps emit public `AppEvent`s alongside per-user `UserEvent`s. The indexed `eventSubType` must match the exact `bytes32` value emitted by the app. This example assumes an app that pads the label `global_state_snapshot` with zeros. For a Nova invoice receipt, pass the receipt hash directly or use `undefined` to omit the subtype filter.
 
 ```typescript
+import { encodeBytes32String } from "ethers";
+
 const appEvents = await client.getAppEvents(
   currentBlock,                 // fromBlock (upper bound)
   deployBlock,                  // toBlock (lower bound)
   applicationId,
   undefined,                    // requestId filter (or undefined)
-  "global_state_snapshot",      // eventSubType filter (or undefined)
+  encodeBytes32String("global_state_snapshot"),
 );
 
 for (const ev of appEvents) {
@@ -689,8 +688,8 @@ import {
 | `getSignerKeyPair()` | Derive the user's P-521 key pair from their wallet |
 | `getRequestCompletedEvent(requestId, fromBlock, toBlock)` | Query for PROCESS/DEANONYMIZATION/ASSOCIATEKEY/TRUSTPROCESS completion (returns `RequestResult`, whose `status` is `0n` on success) |
 | `getDeployRequestCompletedEvent(applicationId?, requestId?, fromBlock, toBlock)` | Query for DEPLOYAPP completion |
-| `getCurrentUserEvents(fromBlock, toBlock, applicationId, requestId, eventSubType, filter, stopAtFirst)` | Get and decrypt per-user `UserEvent`s. `eventSubType` is a `bytes32` hex (use `ethers.encodeBytes32String`). |
-| `getAppEvents(fromBlock, toBlock, applicationId, requestId?, eventSubType?)` | Get plaintext application-level `AppEvent`s |
+| `getCurrentUserEvents(fromBlock, toBlock, applicationId, requestId, eventSubType, filter, stopAtFirst)` | Decrypt per-user `UserEvent`s and filter their payloads. Pass a `bytes32` hex string or `undefined` for `eventSubType`. |
+| `getAppEvents(fromBlock, toBlock, applicationId, requestId?, eventSubType?)` | Get plaintext application-level `AppEvent`s. Pass a `bytes32` hex string or `undefined` for `eventSubType`. |
 | `decryptAndFilterEvents(events, filter, stopAtFirst)` | Decrypt and filter raw contract events |
 | `getPendingClaims(tokenAddress, payee)` | Check pending withdrawal balance per token for an address |
 | `claim(tokenAddress, payee)` | Execute pull-payment claim of pending balance |
