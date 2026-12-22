@@ -147,7 +147,7 @@ def preflight(config, project):
     )
 
 
-def wallet_payload(directory, account, erc20=False):
+def wallet_payload(directory, account, erc20=False, reports=False):
     files = {}
     for name, expected in SHA256.items():
         data = (directory / name).read_bytes()
@@ -156,13 +156,16 @@ def wallet_payload(directory, account, erc20=False):
         files[name] = data
     files["test-account"] = account.removeprefix("0x").encode()
     files["wallet.py"] = (HERE / "wallet.py").read_bytes()
+    if reports:
+        files["reports.py"] = (HERE / "reports.py").read_bytes()
+    if erc20 or reports:
+        files["erc20.py"] = (HERE / "erc20.py").read_bytes()
     if erc20:
         # Use the generated Vela binding as data only. Do not execute Go code.
         binding = (directory / "MockERC20.go").read_bytes().replace(b"\r\n", b"\n")
         if hashlib.sha256(binding).hexdigest() != MOCK_SHA256:
             raise RuntimeError("SHA-256 mismatch for MockERC20.go. Use Vela v0.3.0.")
         files["mock.hex"] = re.search(rb'Bin: "(0x[0-9a-fA-F]+)"', binding)[1]
-        files["erc20.py"] = (HERE / "erc20.py").read_bytes()
         files["multi_app.py"] = (HERE / "multi_app.py").read_bytes()
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
@@ -195,6 +198,7 @@ def main():
         help="Select the Vela Docker images. The default comes from the Starter Kit.",
     )
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reports", action="store_true", help="verify ETH balance and transaction history reports")
     mode.add_argument("--erc20", action="store_true", help="run the six-decimal mock USDC scenario")
     mode.add_argument("--mixed", action="store_true", help="test ETH and mock USDC claims in both orders")
     mode.add_argument("--multi-app", action="store_true", help="test ETH and mock USDC across two Nova apps")
@@ -207,6 +211,9 @@ def main():
     if two_apps:
         wallet_timeout = 900
         script = "multi_app.py"
+    if args.reports:
+        wallet_timeout = 900
+        script = "reports.py"
     project = "nova-smoke-" + secrets.token_hex(6)
 
     def compose(*command, **kwargs):
@@ -234,7 +241,8 @@ def main():
     if args.vela_version:
         ENV["VELA_IMAGE_TAG"] = args.vela_version
     config = json.loads(compose("config", "--format", "json"))
-    payload = wallet_payload(args.artifacts, config["services"]["deployer"]["environment"]["PRIVATE_KEY"], use_token)
+    account = config["services"]["deployer"]["environment"]["PRIVATE_KEY"]
+    payload = wallet_payload(args.artifacts, account, erc20=use_token, reports=args.reports)
     preflight(config, project)
     if has_resources(project):
         raise RuntimeError(f"Compose project {project} already exists")
@@ -292,6 +300,9 @@ def main():
             print(message, file=sys.stderr, flush=True)
         else:
             print(f"Removed {project}", flush=True)
+    if args.reports:
+        print("PASS: Nova deposit -> private transfer -> withdrawal -> request and download reports")
+        return
     if args.allowlists:
         print("PASS: Nova ETH-only app refunded mock USDC and the second app accepted it")
         return

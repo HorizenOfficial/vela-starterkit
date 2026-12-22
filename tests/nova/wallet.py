@@ -248,15 +248,20 @@ def setup_wallets(processor, authenticator, token=None, *, allow_usdc=True):
     alice["ApplicationID"] = app
     register()
 
+    bob, address = register_funded_wallet(alice)
+    return alice, bob, address, app
+
+
+def register_funded_wallet(settings):
     keys = cli("generatekeys", expected=r"^P521:\s*([0-9a-fA-F]+)\s+secp:\s*([0-9a-fA-F]+)$")
-    bob = dict(alice, keyP521=keys[1], keySecp256k1=keys[2])
-    select_wallet(bob)
+    wallet = dict(settings, keyP521=keys[1], keySecp256k1=keys[2])
+    select_wallet(wallet)
     address = cli("getaddress", expected=r"^(0x[0-9a-fA-F]{40})$")[1]
     if address.lower() == ACCOUNT or int(rpc("eth_getBalance", address, "latest"), 16):
-        raise SystemExit("Expected a fresh second wallet")
+        raise SystemExit("Expected a fresh wallet")
     rpc("anvil_setBalance", address, hex(ETH))
     register()
-    return alice, bob, address, app
+    return wallet, address
 
 
 def eth_invoice_receipt(invoice, recipient, amount):
@@ -318,6 +323,7 @@ def invoice_transfer(app, processor, alice, bob, address):
     if balances(bob, address, "0.6") != bob_before:
         raise SystemExit("Invoice transfer changed the recipient's public or pending ETH")
     print(f"Verified 100-byte invoice receipt: fee={fee} refund={100 - fee} gas={gas} wei")
+    return invoice
 
 
 def main(processor, authenticator):

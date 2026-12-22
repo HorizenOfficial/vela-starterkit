@@ -1,6 +1,6 @@
 # Nova payment integration test
 
-Run these tests from the Starter Kit root to verify deposits, private transfers between two wallets, withdrawals and public payouts. Choose ETH (default), mock USDC (`--erc20`), both assets in one app (`--mixed`) or two apps with matching (`--multi-app`) or different (`--allowlists`) token permissions.
+Run these tests from the Starter Kit root to verify deposits, private transfers between two wallets, withdrawals and public payouts. Choose ETH (default), mock USDC (`--erc20`), both assets in one app (`--mixed`) or two apps with matching (`--multi-app`) or different (`--allowlists`) token permissions. Use `--reports` to check ETH balances and transaction histories through the Authority Service.
 
 ## Before the first run
 
@@ -16,7 +16,7 @@ docker compose --env-file dockerfiles/.env.dev -f dockerfiles/docker-compose.yml
 
 ## Select the Vela images
 
-By default, the runner uses the Starter Kit's Compose configuration. Pass `--vela-version v0.4.0` or `--vela-version v0.3.0` to select the six Vela service images for a single run. This works with all five payment modes. The runner filters shell variables, including `VELA_IMAGE_TAG`, so use the flag even if you set the variable for the image pull.
+By default, the runner uses the Starter Kit's Compose configuration. Pass `--vela-version v0.4.0` or `--vela-version v0.3.0` to select the six Vela service images for a single run. This works with all payment modes. The runner filters shell variables, including `VELA_IMAGE_TAG`, so use the flag even if you set the variable for the image pull.
 
 For example, preload Vela v0.4.0 in a POSIX shell and run the ETH scenario from the Starter Kit root.
 
@@ -55,6 +55,22 @@ The default ETH scenario checks the UTF-8 byte limit on `--invoice-id` with the 
 Bob's pending balance must increase by the withdrawal plus any unused portion of the 100 wei request fee. The test checks the claim receipt and verifies that the public balance increase plus gas equals the entire pending amount, including earlier fee refunds. Pending claims must then be zero. A second claim must report that there is nothing to claim.
 
 A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for either two-app mode. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
+
+## Verify balance and transaction reports
+
+```sh
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 --reports
+```
+
+This ETH scenario uses the three pinned Nova release files. It registers a third wallet and grants it reporting permission for this application on the local Anvil chain. Report files stay in the test container's temporary filesystem.
+
+1. Alice deposits 1 ETH and sends Bob 0.6 ETH with a 100-byte invoice. Bob withdraws 0.4 ETH to his own address. Leave the withdrawal pending to check that reporting preserves it.
+2. Compare the wallet balances (0.4 ETH for Alice and 0.2 ETH for Bob) with on-chain custody and the auditor's downloaded balance report. Check the withdrawal and fee refund separately.
+3. Download each user's history. Alice sees the deposit and transfer. Bob sees the same transfer and his withdrawal. Compare the type, nonce, accounts, ETH token, amount in wei, timestamp and invoice.
+4. Use the actual timestamps in seconds to test inclusive boundaries, an exact second and empty windows before and after the activity. Balances must stay current even when the transaction list is empty.
+5. Download the balance report again and recheck both wallets, custody and Bob's pending payment.
+
+For each of the nine reports, match the wallet's report ID to a new submission and a successful completion in the subgraph. Download and decrypt the report with the auditor's wallet, then check the application ID, request ID and authority address. The test covers both the raw hex ID and the ID prefixed by the application number.
 
 ## Run with mock USDC
 
