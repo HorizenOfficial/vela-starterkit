@@ -97,7 +97,7 @@ services:
       - LOG_SERVER_FILE_COMPRESS
       - CHAIN_RPC_PROTOCOL
       - CHAIN_RPC_ADDRESS
-      - CHAIN_RPC_PORT
+      - CHAIN_RPC_PORT=${CHAIN_RPC_PORT:-8545}
       - CHAIN_PROCESSOR_ADDRESS
       - CHAIN_TEEAUTHENTICATOR_ADDRESS
       - BLOCKCHAIN_POLLING_INTERVAL
@@ -133,7 +133,7 @@ services:
       - AUTHORITY_SERVICE_NONCE_TTL
       - CHAIN_RPC_PROTOCOL
       - CHAIN_RPC_ADDRESS
-      - CHAIN_RPC_PORT
+      - CHAIN_RPC_PORT=${CHAIN_RPC_PORT:-8545}
       - CHAIN_PROCESSOR_ADDRESS
       - AUTHORITY_SERVICE_SUBGRAPH_URL
       - MANAGER_REPORTS_FOLDER=${MANAGER_REPORTS_FOLDER:-/reports}
@@ -165,7 +165,7 @@ services:
       - DATA_FOLDER=${CHAIN_DATA_FOLDER:-/data}
       - RPCPORT=${CHAIN_RPC_PORT:-8545}
     ports:
-      - "${CHAIN_RPC_PORT}:${CHAIN_RPC_PORT}"
+      - "${CHAIN_RPC_PORT:-8545}:${CHAIN_RPC_PORT:-8545}"
     networks:
       pes_network:
         ipv4_address: ${CHAIN_RPC_ADDRESS}
@@ -255,7 +255,7 @@ services:
       postgres_pass: let-me-in
       postgres_db: graph-node
       ipfs: "subgraph-ipfs:5001"
-      ethereum: "local:http://${CHAIN_RPC_ADDRESS}:${CHAIN_RPC_PORT}"
+      ethereum: "local:http://${CHAIN_RPC_ADDRESS}:${CHAIN_RPC_PORT:-8545}"
       GRAPH_LOG: info
     networks:
       pes_network:
