@@ -20,14 +20,7 @@ It starts a dev chain using [Foundry Anvil](https://getfoundry.sh/anvil/overview
     docker compose up
     ```
 
-    The startup sequence is:
-    1. **chain** (Anvil) starts and becomes available
-    2. **subgraph-postgres**, **subgraph-ipfs** start (Graph Node infrastructure)
-    3. **deployer** connects to the chain, deploys all smart contracts, writes the deployed addresses to a shared volume, and exits
-    4. **subgraph-node** (Graph Node) starts, connects to the chain, and becomes healthy
-    5. **subgraph-deployer** reads the deployed contract addresses, generates a local subgraph manifest, and deploys the subgraph to Graph Node, then exits
-    6. **executor** starts
-    7. **manager** and **authorityservice** start, reading the deployed contract addresses and querying the subgraph automatically
+    Services start in parallel. In another terminal in `dockerfiles/`, run `docker compose ps --all`. Wait for `deployer` and `subgraph-deployer` to exit with code 0 and for `executor`, `manager` and `authorityservice` to be running. Use `docker compose logs manager` to confirm that the Manager completed its handshake with the Executor.
 
 ## Additional info:
 
@@ -49,57 +42,88 @@ It starts a dev chain using [Foundry Anvil](https://getfoundry.sh/anvil/overview
 - **Contracts modified**: rebuild the deployer image, delete both volumes, and restart.
 - **Upgrading from a previous Vela version**: run `docker compose down -v` before `docker compose up`. Otherwise the deployer finds the old contracts on the existing chain, skips deployment, and the new Manager and Executor run against the old contracts.
 
-## Where to go next
-The system is up and running, and you can deploy an app on-chain via the descriptor flow. Each deploy derives its own `applicationId` from the on-chain `requestId`, so there is no need to rename the WASM file or reserve a fixed id.
+## Make a private ETH transfer with Nova
 
-Practical how-to for the `vela-nova` test app (Private transfer):
-- go to https://github.com/HorizenOfficial/vela-nova/releases/tag/v0.3.0 <br>
-*(look for 0.3.0 tag for a compatible version with this dev enviroment)*
-- download `payment_app.wasm` and `novaw-linux` wallet
-- use the novaw-linux wallet executable to submit the deploy and interact with the app:
+Alice deploys the app and deposits 1 ETH. Bob joins the same app to receive 0.5 ETH. Use only disposable keys on the local Anvil chain.
 
-    ```
-    novaw-linux deployapp --wasm /absolute/path/to/payment_app.wasm --max-value-fee "100 wei"
-    ```
+### Configure both wallets
 
-    The wallet uploads the WASM to the authority service (`POST /deploy/upload`) and submits the on-chain deploy request; the Manager picks it up, forwards the artifact to the Executor, and the TEE verifies the WASM fingerprint against the on-chain descriptor before loading the module.
+From `dockerfiles/`, read the proxy addresses for this deployment:
 
-    To pass constructor params to the app, add either `--allowed-tokens MOCK,0x...` (ERC-20 symbols/addresses to allowlist) or `--deploy-payload '<json>'` (any valid JSON, passed verbatim to the app's `deploy`). The two options cannot be combined.
+```bash
+docker compose exec -T manager grep -E '^CHAIN_(PROCESSOR|TEEAUTHENTICATOR)_ADDRESS=' /deploy-data/deployed_addresses.env
+```
 
-    For deploying an app, your wallet account needs to have the `DEPLOYER_ROLE` role. In this setup, the default account with `DEPLOYER_ROLE` role can be found in .env.dev file in DEPLOYER_PRIVATE_KEY variable. If you submit deploys from a different account, grant it first the `DEPLOYER_ROLE` role with the ProcessorEndpoint management script (`contracts/scripts/management/addAllowedDeployer.ts`) using the admin account.
+Download `novaw-linux`, `payment_app.wasm` and `wallet.conf.template` from [Nova v0.3.0](https://github.com/HorizenOfficial/vela-nova/releases/tag/v0.3.0) into a fresh directory outside the repository. Run the remaining commands from that directory in Bash. The wallet reads `wallet.conf` from its working directory, even for `generatekeys`.
 
+```bash
+umask 077
+chmod +x novaw-linux
+mkdir alice bob
+for wallet in alice bob; do
+  cp novaw-linux "$wallet/"
+  cp wallet.conf.template "$wallet/wallet.conf"
+  echo "Generating keys for $wallet"
+  (cd "$wallet" && ./novaw-linux generatekeys)
+done
+```
 
-    Use wallet.conf.template (rename it to wallet.conf) as wallet config file, with the following properties set to connect to this dev environment:
-    
-    ```
-    rpcUrl=http://localhost:8545
-    ProcessorAddress=0xa513E6E4b8f2a923D98304ec87F64353C4D5C853
-    TeeAuthenticatorAddress=0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9
-    AuthorityServiceURL=http://localhost:8081
-    SubgraphURL=http://localhost:8000/subgraphs/name/hcce
-    ```
-    These are the (proxy) addresses the deployer produces on a freshly reset chain; they only hold while the contract deploy sequence is unchanged. The authoritative values for a run are printed in the deployer log (`docker logs vela-skit-deployer`).
+Edit both `alice/wallet.conf` and `bob/wallet.conf`. Replace the two placeholders with the corresponding addresses printed by the Manager command above.
 
-    You will need also to set two keys property:
-    - keySecp256k1 property: you can use one of the private keys of the defaults Anvil accounts, which are pre-founded with 1000 ETH.
-    - keyP521 (used for private communication with the TEE): you can generate one with: <br>
-    ./novaw-linux generatekeys
+```properties
+rpcUrl=http://localhost:8545
+ProcessorAddress=<CHAIN_PROCESSOR_ADDRESS>
+TeeAuthenticatorAddress=<CHAIN_TEEAUTHENTICATOR_ADDRESS>
+AuthorityServiceURL=http://localhost:8081
+SubgraphURL=http://localhost:8000/subgraphs/name/hcce
+```
 
-    Type "./novaw-linux help" on a terminal to have an help on the wallet commands.
+- Set each wallet's `keyP521` to its own `P521` output. Leave `ApplicationID` blank for now.
+- For Alice's `keySecp256k1`, use the local `DEPLOYER_PRIVATE_KEY` from `dockerfiles/.env.dev`. This account has `DEPLOYER_ROLE`.
+- For Bob's `keySecp256k1`, use a different prefunded Anvil account. Both wallets need public ETH for gas and fees. The new `secp` keys printed by `generatekeys` have no funds by default.
 
-    You will need to deploy the app first, from an account with `DEPLOYER_ROLE` role:
+Enter private keys as hex without the `0x` prefix. Keep the output and configuration files private.
 
-    novaw-linux deployapp --wasm /absolute/path/to/payment_app.wasm --max-value-fee "100 wei"
+### Deploy once and register both wallets
 
-    Then you can try the following ones:
+```bash
+(cd alice && ./novaw-linux deployapp --wasm "$PWD/../payment_app.wasm" --max-value-fee "100 wei")
+```
 
-    ./novaw-linux registeruser <br>
-    ./novaw-linux getpublicbalance <br>
-    ./novaw-linux deposit -a "1 ETH" <br>
-    ./novaw-linux getprivatebalance <br>
-    ./novaw-linux privatetransfer <br>
+The wallet uploads the WASM to the Authority Service (`POST /deploy/upload`) and submits an on-chain deploy request. The Manager forwards the artifact to the Executor. The TEE verifies the WASM fingerprint against the on-chain descriptor before loading the module.
 
+Wait for `Deploy app completed successfully`. Copy only the resulting `ApplicationID` value from `alice/wallet.conf` into `bob/wallet.conf`. Each deployment derives a new ID from its request ID, so Bob must join Alice's deployment.
 
+```bash
+(cd alice && ./novaw-linux registeruser)
+(cd bob && ./novaw-linux registeruser)
+```
+
+Check for `Public key registered successfully` from each wallet before continuing. Nova v0.3.0 can print an error and still exit with code 0.
+
+### Deposit and transfer
+
+```bash
+(cd alice && ./novaw-linux getpublicbalance)
+(cd alice && ./novaw-linux deposit --amount "1 ETH")
+(cd alice && ./novaw-linux getprivatebalance)
+```
+
+Once Alice's private balance is `1 ETH`, use Bob's public address as the recipient:
+
+```bash
+BOB_ADDRESS=$(cd bob && ./novaw-linux getaddress)
+(cd alice && ./novaw-linux privatetransfer --to "$BOB_ADDRESS" --amount "0.5 ETH")
+(cd alice && ./novaw-linux getprivatebalance)
+(cd bob && ./novaw-linux getprivatebalance)
+```
+
+After `Private transfer completed successfully`, both private balances should read `0.5 ETH`. Bob receives the funds inside the app.
+
+### Other deployment options
+
+- To pass constructor parameters to `deployapp`, use either `--allowed-tokens` for ERC-20 symbols or addresses, or `--deploy-payload` for a JSON payload. These options are mutually exclusive.
+- To use a different deployer, have the admin grant it `DEPLOYER_ROLE` with `contracts/scripts/management/addAllowedDeployer.ts`.
 
 ### Other useful repositories to look into:
 
