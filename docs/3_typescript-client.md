@@ -303,7 +303,7 @@ enum RequestType {
 
 ## Waiting for Completion
 
-A request ID confirms submission. Wait for status `0n` on the matching `RequestCompleted` event before using a registered key or spending a deposit. For deployments, pass `"deploy"` to check `DeployRequestCompleted` instead. The application ID is unknown until deployment succeeds, so filter by request ID alone.
+A request ID confirms submission. Wait for status `0n` on the matching `RequestCompleted` event before using a registered key or spending a deposit. For deployments, pass `"deploy"` to check `DeployRequestCompleted` instead. Filter by `receipt.requestId` and leave the application ID filter unset. Use `result.applicationId` only after the matching completion reports status `0n`.
 
 Both SDK methods take the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). The helper makes up to 60 checks, two seconds apart. If it times out, keep the receipt and call the helper again with the same arguments to resume polling without submitting a second transaction.
 
