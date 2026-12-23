@@ -1,0 +1,69 @@
+"""Compile the payment functions from the TypeScript guide using local dependencies."""
+
+import json
+from pathlib import Path
+import re
+import subprocess
+from tempfile import TemporaryDirectory
+
+
+def payment_source(guide):
+    blocks = re.findall(r"^```typescript\n(.*?)^```", guide, re.M | re.S)
+    functions = ("deposit", "privateTransfer", "payWithTestUsdc", "waitForSuccess")
+    selected = []
+    for name in functions:
+        matches = [block for block in blocks if f"export async function {name}(" in block]
+        if len(matches) != 1:
+            raise ValueError(f"Expected one {name} example in the TypeScript guide")
+        selected.append(matches[0])
+    return "\n".join(block for block in blocks if block in selected)
+
+
+def compile_guide(guide, typescript):
+    modules = typescript.resolve().parent
+    options = {
+        "strict": True,
+        "noEmitOnError": True,
+        "target": "ES2022",
+        "module": "ESNext",
+        "moduleResolution": "bundler",
+        "customConditions": ["browser"],
+        "lib": ["ES2022", "DOM"],
+        "types": ["node"],
+        "typeRoots": [(modules / "@types").as_posix()],
+        "baseUrl": modules.as_posix(),
+        "paths": {
+            "@horizen/vela-common-ts": ["@horizen/vela-common-ts/dist/index.d.ts"],
+            "ethers": ["ethers/lib.esm/index.d.ts"],
+        },
+    }
+    source = payment_source(guide.read_text(encoding="utf-8"))
+    with TemporaryDirectory() as work:
+        directory = Path(work)
+        (directory / "payments.ts").write_text(source, encoding="utf-8")
+        config = {"compilerOptions": options, "files": ["payments.ts"]}
+        (directory / "tsconfig.json").write_text(json.dumps(config), encoding="utf-8")
+        try:
+            subprocess.run(
+                ["node", typescript.resolve() / "bin/tsc", "-p", directory],
+                cwd=directory, check=True, timeout=60,
+            )
+        except subprocess.SubprocessError as error:
+            raise RuntimeError("Could not compile the TypeScript payment examples") from error
+        return (directory / "payments.js").read_bytes()
+
+
+def confirmation_files(guide, typescript, wasm):
+    modules = typescript.resolve().parent
+    files = {
+        "confirmations.mjs": Path(__file__).with_name("confirmations.mjs").read_bytes(),
+        "payment_app.wasm": wasm,
+        "payments.js": compile_guide(guide, typescript),
+        "package.json": b'{"type":"module"}',
+    }
+    # Ship just the browser bundles used by the guide, without mounting the host.
+    for name, bundle in (("ethers", "ethers.min.js"), ("@horizen/vela-common-ts", "index.js")):
+        prefix = f"node_modules/{name}/"
+        files[prefix + "index.js"] = (modules / name / "dist" / bundle).read_bytes()
+        files[prefix + "package.json"] = b'{"type":"module","main":"index.js"}'
+    return files

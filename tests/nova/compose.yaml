@@ -55,3 +55,15 @@ services:
     tmpfs:
       - /wallet:exec,nosuid,nodev,size=64m,uid=1000,gid=1000,mode=0700
     command: ["sleep", "1200"]
+  node-test:
+    <<: *test
+    profiles: [confirmations]
+    image: node:20-slim
+    networks: [pes_network]
+    read_only: true
+    cap_drop: [ALL]
+    user: "1000:1000"
+    working_dir: /work
+    tmpfs:
+      - /work:noexec,nosuid,nodev,size=32m,uid=1000,gid=1000,mode=0700
+    command: ["sleep", "1200"]

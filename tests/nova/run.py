@@ -147,13 +147,18 @@ def preflight(config, project):
     )
 
 
-def wallet_payload(directory, account, erc20=False, reports=False):
+def release_files(directory):
     files = {}
     for name, expected in SHA256.items():
         data = (directory / name).read_bytes()
         if hashlib.sha256(data).hexdigest() != expected:
             raise RuntimeError(f"SHA-256 mismatch for {name}. Use the Nova v0.3.0 release.")
         files[name] = data
+    return files
+
+
+def wallet_payload(directory, account, erc20=False, reports=False):
+    files = release_files(directory)
     files["test-account"] = account.removeprefix("0x").encode()
     files["wallet.py"] = (HERE / "wallet.py").read_bytes()
     if reports:
@@ -167,6 +172,10 @@ def wallet_payload(directory, account, erc20=False, reports=False):
             raise RuntimeError("SHA-256 mismatch for MockERC20.go. Use Vela v0.3.0.")
         files["mock.hex"] = re.search(rb'Bin: "(0x[0-9a-fA-F]+)"', binding)[1]
         files["multi_app.py"] = (HERE / "multi_app.py").read_bytes()
+    return archive_files(files)
+
+
+def archive_files(files):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
         for name, data in files.items():
@@ -203,7 +212,13 @@ def main():
     mode.add_argument("--mixed", action="store_true", help="test ETH and mock USDC claims in both orders")
     mode.add_argument("--multi-app", action="store_true", help="test ETH and mock USDC across two Nova apps")
     mode.add_argument("--allowlists", action="store_true", help="compare ETH-only and ETH + USDC apps")
+    mode.add_argument(
+        "--confirmations", type=Path, nargs=2, metavar=("GUIDE", "TYPESCRIPT"),
+        help="exercise delayed and failed requests with the guide and a local TypeScript package",
+    )
     args = parser.parse_args()
+    if args.confirmations and args.stop_authority:
+        parser.error("--confirmations needs a running authority service")
     two_apps = args.multi_app or args.allowlists
     use_token = args.erc20 or args.mixed or two_apps
     wallet_timeout = 600 if args.mixed else 300
@@ -227,6 +242,7 @@ def main():
             KIT / "docker-compose.yml",
             "-f",
             HERE / "compose.yaml",
+            *(["--profile", "confirmations"] if args.confirmations else []),
             *command,
             step=f"compose {command[0]}",
             **kwargs,
@@ -241,8 +257,18 @@ def main():
     if args.vela_version:
         ENV["VELA_IMAGE_TAG"] = args.vela_version
     config = json.loads(compose("config", "--format", "json"))
-    account = config["services"]["deployer"]["environment"]["PRIVATE_KEY"]
-    payload = wallet_payload(args.artifacts, account, erc20=use_token, reports=args.reports)
+    if args.confirmations:
+        from confirmations import confirmation_files
+
+        wasm = release_files(args.artifacts)["payment_app.wasm"]
+        node_payload = archive_files(confirmation_files(*args.confirmations, wasm))
+        payload = archive_files({"wallet.py": (HERE / "wallet.py").read_bytes()})
+        wallet_timeout = 45
+        entry = ["-c", "import sys, wallet; wallet.check_chain(*sys.argv[1:])"]
+    else:
+        account = config["services"]["deployer"]["environment"]["PRIVATE_KEY"]
+        payload = wallet_payload(args.artifacts, account, erc20=use_token, reports=args.reports)
+        entry = [script]
     preflight(config, project)
     if has_resources(project):
         raise RuntimeError(f"Compose project {project} already exists")
@@ -264,7 +290,7 @@ def main():
             "/deploy-data/deployed_addresses.env",
         )
         addresses = dict(re.findall(r"""^CHAIN_(\w+)_ADDRESS=['"]?(0x[a-fA-F0-9]{40})""", deployed, re.M))
-        print("Checking the Nova wallet", flush=True)
+        print("Checking local Anvil" if args.confirmations else "Checking the Nova wallet", flush=True)
         compose(
             "exec",
             "-T",
@@ -273,7 +299,7 @@ def main():
             "-ec",
             f'umask 077; tar -xf -; exec timeout {wallet_timeout} python -uB "$@" 2>&1',
             "test",
-            script,
+            *entry,
             addresses["PROCESSOR"],
             addresses["TEEAUTHENTICATOR"],
             *(["--mixed"] if args.mixed else []),
@@ -281,6 +307,14 @@ def main():
             timeout=wallet_timeout + 30,
             payload=payload,
         )
+        if args.confirmations:
+            print("Checking registration and deployment confirmations", flush=True)
+            compose(
+                "exec", "-T", "node-test", "sh", "-ec",
+                'umask 077; tar -xf -; exec timeout 650 node --experimental-global-webcrypto confirmations.mjs "$@" 2>&1',
+                "test", addresses["PROCESSOR"], addresses["TEEAUTHENTICATOR"],
+                timeout=680, payload=node_payload,
+            )
         if args.stop_authority:
             raise RuntimeError("Wallet unexpectedly succeeded during the outage")
         completed = True
@@ -300,6 +334,9 @@ def main():
             print(message, file=sys.stderr, flush=True)
         else:
             print(f"Removed {project}", flush=True)
+    if args.confirmations:
+        print("PASS: delayed confirmation, rejected registration and failed deployment")
+        return
     if args.reports:
         print("PASS: Nova deposit -> private transfer -> withdrawal -> request and download reports")
         return

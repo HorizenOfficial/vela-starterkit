@@ -56,6 +56,30 @@ Bob's pending balance must increase by the withdrawal plus any unused portion of
 
 A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for `--reports` or either two-app mode. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
 
+## Check delayed and rejected requests
+
+Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/811b6fc7e2d0a0a9a2bf6d470cf0ed4f19fe9b78/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Other modes do not require Node.
+
+With Node.js, npm and the Nova artifacts available, prepare the dependencies once. These commands use the guide from the linked revision.
+
+```sh
+mkdir -p ../nova-guide
+git show 811b6fc7e2d0a0a9a2bf6d470cf0ed4f19fe9b78:docs/3_typescript-client.md > ../nova-guide/guide.md
+npm install --prefix ../nova-guide --ignore-scripts typescript@5.9.3 @types/node@22.7.5 @horizen/vela-common-ts@0.2.0 ethers@6.18.0
+docker pull node:20-slim
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
+  --confirmations ../nova-guide/guide.md ../nova-guide/node_modules/typescript
+```
+
+If the guide revision is missing locally, use a checkout of [Starter Kit #12](https://github.com/HorizenOfficial/vela-starterkit/pull/12) and pass its `docs/3_typescript-client.md` directly. Only use trusted guide and dependency files.
+
+- Submit a deployment with an invalid token address. Check the failed completion (code 10), then deploy the same WASM successfully under a different ID.
+- Submit a malformed registration for the new app. Verify the failure (code 7) and unchanged zero ETH custody. A timeout or an error before submission fails the test.
+- Register the same wallet with valid data. Simulate an indexing delay by hiding the first two available completions from the guide. Check that the ID stays fixed, the wallet submits once and polling eventually returns the real success event.
+- Deposit 1 test ETH. Verify the private balance from the matching user event and check ETH custody on the contract.
+
+Each submission must have a successful transaction receipt and advance the sender's nonce by one. The guide must report failed completions with the same request ID, error code and message as the chain. The Node step times out after 650 seconds.
+
 ## Verify balance and transaction reports
 
 ```sh
