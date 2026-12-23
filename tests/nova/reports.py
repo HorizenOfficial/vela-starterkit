@@ -122,6 +122,17 @@ def check_history(rows, expected):
             raise SystemExit(f"Invalid transaction timestamp: {row['timestamp']}")
 
 
+def check_transfer_windows(history, sender, recipient, sent, received):
+    # Unix-second filters include every payment at the boundary, in nonce order.
+    middle = sent[1]["timestamp"]
+    since = [row for row in sent if row["timestamp"] >= middle]
+    until = [row for row in received if row["timestamp"] <= middle]
+    exact = [row for row in received if row["timestamp"] == middle]
+    check("inclusive start", history(sender, "--from-timestamp", str(middle)), since)
+    check("inclusive end", history(recipient, "--to-timestamp", str(middle)), until)
+    check("one second", history(recipient, "--from-timestamp", str(middle), "--to-timestamp", str(middle)), exact)
+
+
 def main(processor, authenticator):
     check_chain(processor, authenticator)
     alice, bob, address, app = setup_wallets(processor, authenticator)
@@ -175,12 +186,7 @@ def main(processor, authenticator):
     print("History in seconds:", start, middle, end)
     if not (deposit_started <= start <= deposit_finished <= middle <= transfer_finished <= end <= withdrawal_finished):
         raise SystemExit("Reported timestamps fall outside the observed payment windows")
-    if not start < middle < end:
-        raise SystemExit("Payments need distinct seconds to test the time filters")
-
-    check("inclusive start", history(a, "--from-timestamp", str(middle)), sent[1:])
-    check("inclusive end", history(b, "--to-timestamp", str(middle)), received[:1])
-    check("one second", history(b, "--from-timestamp", str(middle), "--to-timestamp", str(middle)), received[:1])
+    check_transfer_windows(history, a, b, sent, received)
     check("after last", history(b, "--from-timestamp", str(end + 1)), [])
     check("before first", history(a, "--to-timestamp", str(start - 1)), [])
     check("unchanged snapshot", report(app, auditor, "balances"), snapshot)

@@ -67,7 +67,7 @@ This ETH scenario uses the three pinned Nova release files. It registers a third
 1. Alice deposits 1 ETH and sends Bob 0.6 ETH with a 100-byte invoice. Bob withdraws 0.4 ETH to his own address. Leave the withdrawal pending to check that reporting preserves it.
 2. Compare the wallet balances (0.4 ETH for Alice and 0.2 ETH for Bob) with on-chain custody and the auditor's downloaded balance report. Check the withdrawal and fee refund separately.
 3. Download each user's history. Alice sees the deposit and transfer. Bob sees the same transfer and his withdrawal. Compare the type, nonce, accounts, ETH token, amount in wei, timestamp and invoice.
-4. Use the actual timestamps in seconds to test inclusive boundaries, an exact second and empty windows before and after the activity. Balances must stay current even when the transaction list is empty.
+4. Use the actual timestamps in seconds to test inclusive boundaries, an exact second and empty windows before and after the activity. When payments share a second, keep every matching record in nonce order. Balances must stay current even when the transaction list is empty.
 5. Download the balance report again and recheck both wallets, custody and Bob's pending payment.
 
 For each of the nine reports, match the wallet's report ID to a new submission and a successful completion in the subgraph. Download and decrypt the report with the auditor's wallet, then check the application ID, request ID and authority address. The test covers both the raw hex ID and the ID prefixed by the application number.
@@ -167,4 +167,4 @@ python tests/nova/run.py ../nova-artifacts --stop-authority
 
 This stops only the test project's authority service. Expect `authorityservice:8081 did not become ready`, cleanup and exit code 1.
 
-If cleanup also fails, the runner reports the project name and cleanup error on stderr and preserves the original failure. A cleanup failure alone also exits with an error. To test these paths without Docker, run `python -m unittest discover -s tests/nova -p test_run.py`.
+If cleanup also fails, the runner reports the project name and cleanup error on stderr and preserves the original failure. A cleanup failure alone also exits with an error. To check cleanup, image selection and report time filters without Docker, run `python -m unittest discover -s tests/nova`.
