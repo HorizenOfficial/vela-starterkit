@@ -27,7 +27,7 @@ A typical user interaction follows this flow:
 ```
 1. Connect wallet           →  ethersSignerFromBrowser()
 2. Initialize client        →  new VelaClient(signer, ...)
-3. Register encryption key  →  submitRequest(ASSOCIATEKEY, ...)
+3. Register encryption key  →  submitRequest(ASSOCIATEKEY, ...) → wait for RequestCompleted
 4. Encrypt & send request   →  encryptForTee(payload) → submitRequest(PROCESS, ...)
 5. Wait for completion      →  getRequestCompletedEvent(requestId, ...)
 6. Decrypt response events  →  getCurrentUserEvents(...) or fetchAndDecryptUserEvents(...)
@@ -152,7 +152,7 @@ const jwk = await exportPrivateKeyToJWK(keyPair.privateKey);
 
 ## Registering Your Key (Associate Key)
 
-Before you can receive encrypted events or submit encrypted payloads, your P-521 public key must be registered on-chain via an `ASSOCIATEKEY` request.
+Before you can receive encrypted events or submit encrypted payloads, register your P-521 public key with an `ASSOCIATEKEY` request. The transaction receipt confirms submission. Use [`waitForSuccess`](#waiting-for-completion) from the [payments module](#deposit-funding-your-account) to check that registration succeeded before using the key.
 
 The `ASSOCIATEKEY` payload is either:
 - **133 bytes** — raw uncompressed P-521 public key only, or
@@ -165,8 +165,10 @@ import {
   hexToBytes,
   ETH_TOKEN,
   PROTOCOL_VERSION,
-  buildAssociateKeyPayload,
+  // For option B, also import these helpers.
+  // buildAssociateKeyPayload, generateSeed, encryptSeed, importPublicKeyFromHex,
 } from "@horizen/vela-common-ts";
+import { waitForSuccess } from "./payments.js";
 
 const keyPair = await client.getSignerKeyPair();
 const publicKeyHex = await exportPublicKeyToHex(keyPair.publicKey);
@@ -190,6 +192,7 @@ const receipt = await client.submitRequestAndWaitForRequestId(
   maxFee                     // max fee in wei
 );
 
+await waitForSuccess(client, receipt);
 console.log("Key registered, requestId:", receipt.requestId);
 ```
 
@@ -203,7 +206,7 @@ The [Nova payment app](./2_private-transfer-app.md) uses `PROCESS` for two diffe
 
 ### Deposit (Funding Your Account)
 
-Use the deposit, transfer and completion examples in the same TypeScript module. They use the API shared by the [npm package at 0.2.0](https://www.npmjs.com/package/@horizen/vela-common-ts/v/0.2.0) and the [v0.3.0 source](https://github.com/HorizenOfficial/vela-common-ts/blob/v0.3.0/src/blockchain/client.ts). Amounts are in the asset's smallest units. The fee budget is always in wei.
+Save the deposit, private transfer, [completion helper and payment example](#waiting-for-completion) together in `payments.ts`. They use the API shared by the [npm package at 0.2.0](https://www.npmjs.com/package/@horizen/vela-common-ts/v/0.2.0) and the [v0.3.0 source](https://github.com/HorizenOfficial/vela-common-ts/blob/v0.3.0/src/blockchain/client.ts). Amounts are in the asset's smallest units. The fee budget is always in wei.
 
 For a deposit alone, send an empty payload. The app credits the sender without executing a transfer. For ERC-20 deposits, both the platform and the app must allow the token. This example assumes a fresh allowance and approves exactly the deposit amount.
 
@@ -285,24 +288,30 @@ enum RequestType {
 
 ## Waiting for Completion
 
-A request ID confirms submission. Wait for a matching `RequestCompleted` event with status `0n` before spending a deposit. The SDK takes the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). If polling times out, check the same request ID again before retrying the payment.
+A request ID confirms submission. Wait for status `0n` on the matching `RequestCompleted` event before using a registered key or spending a deposit. For deployments, pass `"deploy"` to check `DeployRequestCompleted` instead. The application ID is unknown until deployment succeeds, so filter by request ID alone.
+
+Both SDK methods take the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). The helper makes up to 60 checks, two seconds apart. If it times out, keep the receipt and call the helper again with the same arguments to resume polling without submitting a second transaction.
 
 ```typescript
 export async function waitForSuccess(
-  client: VelaClient, receipt: Awaited<ReturnType<typeof deposit>>,
+  client: VelaClient,
+  receipt: Awaited<ReturnType<VelaClient["submitRequestAndWaitForRequestId"]>>,
+  kind: "request" | "deploy" = "request",
 ) {
-  const { requestId, transactionReceipt } = receipt;
+  const { requestId, transactionReceipt: { blockNumber } } = receipt;
   for (let attempt = 0; attempt < 60; attempt++) {
-    const result = await client.getRequestCompletedEvent(
-      requestId, undefined, transactionReceipt.blockNumber,
-    );
+    if (attempt > 0) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    const result = kind === "deploy"
+      ? await client.getDeployRequestCompletedEvent(undefined, requestId, undefined, blockNumber)
+      : await client.getRequestCompletedEvent(requestId, undefined, blockNumber);
     if (result) {
       if (result.status !== 0n) {
         throw new Error(`Request ${requestId} failed (${result.errorCode}): ${result.errorMessage}`);
       }
       return result;
     }
-    await new Promise(resolve => setTimeout(resolve, 2000));
   }
   throw new Error(`Still waiting for request ${requestId}`);
 }
@@ -516,6 +525,7 @@ Deploys go through a dedicated endpoint (`submitDeployRequest`) — not `submitR
 
 ```typescript
 import { PROTOCOL_VERSION } from "@horizen/vela-common-ts";
+import { waitForSuccess } from "./payments.js";
 
 const wasmBytes = await fetch("/payment_app.wasm").then(r => r.arrayBuffer());
 const wasmSha256 = new Uint8Array(
@@ -531,19 +541,13 @@ const receipt = await client.submitDeployRequestAndWaitForRequestId(
 
 console.log("Deploy requestId:", receipt.requestId);
 
-// Wait for completion (uses the DeployRequestCompleted event, not RequestCompleted)
-const deployResult = await client.getDeployRequestCompletedEvent(
-  undefined,            // applicationId (unknown until completion)
-  receipt.requestId,
-  currentBlock,
-  deployBlock,
-);
-console.log("Assigned applicationId:", deployResult?.applicationId);
+const deployResult = await waitForSuccess(client, receipt, "deploy");
+console.log("Assigned applicationId:", deployResult.applicationId);
 ```
 
-The contract derives a fresh `applicationId` from the request hash; you learn the value from the `DeployRequestCompleted` event.
+Read the assigned `applicationId` only after [`waitForSuccess`](#waiting-for-completion) returns a successful `DeployRequestCompleted` event.
 
-To wire the app to an external trigger contract (which can enqueue `TRUSTPROCESS` requests), use `submitDeployRequestWithTrigger` / `submitDeployRequestWithTriggerAndWaitForRequestId` instead — they take the same arguments plus a `trigger` address:
+To connect an external trigger contract that can enqueue `TRUSTPROCESS` requests, replace just the `const receipt = ...` statement above with the following call. Keep the same `waitForSuccess(client, receipt, "deploy")` check.
 
 ```typescript
 const receipt = await client.submitDeployRequestWithTriggerAndWaitForRequestId(
