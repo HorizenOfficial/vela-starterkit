@@ -1,4 +1,4 @@
-# Vela TypeScript Client Library (v0.3.0)
+# Vela TypeScript Client Library
 
 The `@horizen/vela-common-ts` library provides everything a browser application needs to interact with the Vela CCE platform: key derivation from a wallet, payload encryption, request submission, event decryption, and withdrawal collection. It is designed for browser environments using the Web Crypto API.
 
@@ -11,12 +11,27 @@ Source code: https://github.com/HorizenOfficial/vela-common-ts
 ## Installation
 
 ```bash
-npm install @horizen/vela-common-ts ethers
+npm install @horizen/vela-common-ts@0.2.0 ethers@6
 ```
 
-The package is published under the `@horizen/` scope. `ethers` v6 is a peer dependency (used for wallet integration and contract interaction).
+The browser examples use the npm package `@horizen/vela-common-ts` at 0.2.0 and its peer dependency `ethers` v6. The Vela contracts have their own version number (v0.3.0 in this guide).
 
-> **Compatibility:** version 0.3.0 of the library targets the Vela v0.3.0 contracts. Vela is deployed on Base (Base Sepolia for testing); any chain it runs on must be at the Cancun hardfork or later.
+For a browser app built with a bundler, merge these options into your TypeScript 5 `tsconfig.json`.
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "customConditions": ["browser"]
+  }
+}
+```
+
+The SDK exports `ethersSignerFromBrowser` through its `browser` entry point. Without that condition, TypeScript can select the Node declarations and report TS2305. Make sure your bundler also uses the `browser` condition when building for the web.
+
+Vela is deployed on Base (Base Sepolia for testing). The chain must support the Cancun hard fork or later.
 
 ---
 
