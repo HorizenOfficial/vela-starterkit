@@ -64,9 +64,14 @@ def stop_command(proc):
             pass
 
 
-def docker(*args, timeout=20, payload=None, step=None):
+def docker(*args, timeout=20, payload=None, step=None, stage=None):
     # Keep config (including the dev keys) and service logs out of the test output.
     step = step or " ".join(args[:2])
+    if stage is not None:
+        # Docker also needs time to unpack the payload and return the result.
+        label, limit = stage
+        step = f"{step} ({label})"
+        timeout = limit + 30
     with subprocess.Popen(
         ["docker", *args],
         env=ENV,
@@ -101,8 +106,8 @@ def docker(*args, timeout=20, payload=None, step=None):
     if payload is not None:
         # Only the test helper writes here. It never echoes raw wallet output.
         print(stdout.decode().strip(), flush=True)
-        if proc.returncode == 124:
-            raise RuntimeError("Nova wallet test timed out")
+        if proc.returncode == 124 and stage is not None:
+            raise RuntimeError(f"{label} timed out after {limit}s")
     if proc.returncode:
         raise RuntimeError(f"Docker {step} failed (exit {proc.returncode})")
     return stdout.decode().strip()
@@ -304,16 +309,18 @@ def main():
             addresses["TEEAUTHENTICATOR"],
             *(["--mixed"] if args.mixed else []),
             *(["--allowlists"] if args.allowlists else []),
-            timeout=wallet_timeout + 30,
+            stage=("Anvil check" if args.confirmations else "Nova wallet test", wallet_timeout),
             payload=payload,
         )
         if args.confirmations:
             print("Checking registration and deployment confirmations", flush=True)
+            node_timeout = 650
             compose(
                 "exec", "-T", "node-test", "sh", "-ec",
-                'umask 077; tar -xf -; exec timeout 650 node --experimental-global-webcrypto confirmations.mjs "$@" 2>&1',
+                f'umask 077; tar -xf -; exec timeout {node_timeout} '
+                'node --experimental-global-webcrypto confirmations.mjs "$@" 2>&1',
                 "test", addresses["PROCESSOR"], addresses["TEEAUTHENTICATOR"],
-                timeout=680, payload=node_payload,
+                stage=("Node confirmation test", node_timeout), payload=node_payload,
             )
         if args.stop_authority:
             raise RuntimeError("Wallet unexpectedly succeeded during the outage")

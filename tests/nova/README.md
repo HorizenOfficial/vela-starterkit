@@ -78,7 +78,7 @@ If the guide revision is missing locally, use a checkout of [Starter Kit #12](ht
 - Register the same wallet with valid data. Simulate an indexing delay by hiding the first two available completions from the guide. Check that the ID stays fixed, the wallet submits once and polling eventually returns the real success event.
 - Deposit 1 test ETH. Verify the private balance from the matching user event and check ETH custody on the contract.
 
-Each submission must have a successful transaction receipt and advance the sender's nonce by one. The guide must report failed completions with the same request ID, error code and message as the chain. The Node step times out after 650 seconds.
+Each submission must have a successful transaction receipt and advance the sender's nonce by one. The guide must report failed completions with the same request ID, error code and message as the chain. The Anvil check times out after 45 seconds and the Node test after 650 seconds. Docker allows an additional 30 seconds per step. A timeout identifies the stage and the limit that expired.
 
 ## Verify balance and transaction reports
 

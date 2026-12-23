@@ -57,6 +57,56 @@ class CleanupTests(unittest.TestCase):
         self.assertIn("nova-smoke-", str(error))
 
 
+class TimeoutTests(unittest.TestCase):
+    def exercise(self, flags, service, host_timeout):
+        with patch.object(run.subprocess, "Popen") as popen, patch.object(run, "Timer"), \
+                patch.object(run, "preflight"), patch.object(run, "has_resources", return_value=False), \
+                patch.object(run, "release_files", return_value={"payment_app.wasm": b"mock"}), \
+                patch("confirmations.confirmation_files", return_value={}), patch.object(run.signal, "signal"), \
+                patch.dict(run.ENV), patch.object(sys, "argv", ["run.py", "artifacts", *flags]), \
+                redirect_stdout(io.StringIO()) as output:
+            proc = popen.return_value.__enter__.return_value
+
+            def communicate(payload, timeout):
+                command = popen.call_args.args[0]
+                proc.returncode = 0
+                if "context" in command:
+                    return b"unix:///local", b""
+                if "config" in command:
+                    return b'{"services":{"deployer":{"environment":{"PRIVATE_KEY":"dummy"}}}}', b""
+                if "manager" in command:
+                    addresses = b"CHAIN_PROCESSOR_ADDRESS=0x" + b"1" * 40
+                    addresses += b"\nCHAIN_TEEAUTHENTICATOR_ADDRESS=0x" + b"2" * 40
+                    return addresses, b""
+                if service in command:
+                    if host_timeout:
+                        raise run.subprocess.TimeoutExpired(command, timeout)
+                    proc.returncode = 124
+                return b"", b""
+
+            proc.communicate.side_effect = communicate
+            with self.assertRaises(RuntimeError) as raised:
+                run.main()
+            self.assertEqual(sum("down" in call.args[0] for call in popen.call_args_list), 1)
+            self.assertNotIn("PASS:", output.getvalue())
+            return str(raised.exception)
+
+    def test_timeouts_identify_stage_and_limit(self):
+        confirmations = ["--confirmations", "guide.md", "typescript"]
+        for flags, service, stage, seconds in (
+            ([], "nova-test", "Nova wallet test", 300),
+            (confirmations, "nova-test", "Anvil check", 45),
+            (confirmations, "node-test", "Node confirmation test", 650),
+        ):
+            with self.subTest(stage=stage, host_timeout=False):
+                self.assertEqual(self.exercise(flags, service, False), f"{stage} timed out after {seconds}s")
+            with self.subTest(stage=stage, host_timeout=True):
+                self.assertEqual(
+                    self.exercise(flags, service, True),
+                    f"Docker compose exec ({stage}) timed out after {seconds + 30}s",
+                )
+
+
 class ImageVersionTests(unittest.TestCase):
     def configured_tag(self, *args):
         seen = []
