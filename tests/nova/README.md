@@ -56,6 +56,31 @@ Bob's pending balance must increase by the withdrawal plus any unused portion of
 
 A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for `--reports` or either two-app mode. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
 
+## Recover a deposit after a confirmation timeout
+
+This mode requires the wallet from [Nova PR #81](https://github.com/HorizenOfficial/vela-nova/pull/81) or a compatible build that prints a request ID on a polling timeout. Build the Linux amd64 executable from a reviewed Nova checkout. For example, on Linux amd64 with the Go toolchain available, run the following from the Starter Kit root.
+
+```sh
+(cd ../vela-nova/wallet && go build -mod=readonly -buildvcs=false -o ../../novaw-recovery .)
+EXPECTED_SHA256=$(sha256sum ../novaw-recovery | cut -d ' ' -f 1)
+```
+
+Record the expected digest of that build. Pass it as the second argument to `--deposit-recovery`.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
+  --deposit-recovery ../novaw-recovery "$EXPECTED_SHA256"
+```
+
+The runner verifies all three pinned release files as usual. Only this mode substitutes the separately checked wallet in the test container. It requires a local Docker engine with pause support.
+
+1. Deploy and register on an isolated Anvil chain. Claim setup refunds and check that the starting private balance, custody and pending ETH are zero.
+2. Pause this project's manager while leaving the chain and subgraph running. Submit 1 ETH with a 100 wei fee cap once. The CLI must time out after four seconds of polling and print the ID. Match the ID, app and sender to a single submission in the receipt. The processor already holds 1 ETH in custody. The private balance and pending refund must still be zero.
+3. Resume the manager and look up that same ID in the subgraph without submitting another deposit. Require one successful completion, one credit, 1 ETH each in the private balance and app custody, and exactly one sender transaction so far. Reconcile the public debit with the deposit, fee cap and receipt gas. Check the fee and success codes against the processor log. With the pinned app and default pricing, 35 fuel units cost 35 wei and the remaining 65 wei become claimable.
+4. Claim the unused fee budget, check the exact public payout after gas and verify that a second claim sends no transaction. Read the same request again and check that the credit count and balances remain unchanged.
+
+The submit and recovery stages have separate limits of 60 and 180 seconds. A timeout alone leaves the result unknown. Always check the original request before considering another deposit.
+
 ## Check delayed and rejected requests
 
 Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/811b6fc7e2d0a0a9a2bf6d470cf0ed4f19fe9b78/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Other modes do not require Node.

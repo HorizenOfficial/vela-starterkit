@@ -162,13 +162,20 @@ def release_files(directory):
     return files
 
 
-def wallet_payload(directory, account, erc20=False, reports=False):
+def wallet_payload(directory, account, erc20=False, reports=False, recovery=None):
     files = release_files(directory)
     files["test-account"] = account.removeprefix("0x").encode()
     files["wallet.py"] = (HERE / "wallet.py").read_bytes()
     if reports:
         files["reports.py"] = (HERE / "reports.py").read_bytes()
-    if erc20 or reports:
+    if recovery:
+        path, digest = recovery
+        wallet = Path(path).read_bytes()
+        if hashlib.sha256(wallet).hexdigest() != digest.lower():
+            raise RuntimeError("SHA-256 mismatch for the local recovery wallet")
+        files["novaw-linux"] = wallet
+        files["deposit_recovery.py"] = (HERE / "deposit_recovery.py").read_bytes()
+    if erc20 or reports or recovery:
         files["erc20.py"] = (HERE / "erc20.py").read_bytes()
     if erc20:
         # Use the generated Vela binding as data only. Do not execute Go code.
@@ -203,6 +210,29 @@ def has_resources(project):
     )
 
 
+def recover_deposit(compose):
+    def run_stage(name, limit):
+        compose(
+            "exec", "-T", "nova-test", "sh", "-ec",
+            'umask 077; exec timeout "$1" python -uB deposit_recovery.py "$2" 2>&1', "test", str(limit), name,
+            stage=(f"Deposit {name}", limit), payload=b"",
+        )
+
+    # Keep Anvil and the subgraph live. Only our own manager stops processing requests.
+    try:
+        compose("pause", "manager")
+        run_stage("submit", 60)
+    except (Exception, KeyboardInterrupt):
+        # The pause may have succeeded even if the Docker client was interrupted.
+        try:
+            compose("unpause", "manager")
+        except (RuntimeError, OSError) as error:
+            print(f"Could not resume manager: {error}", file=sys.stderr, flush=True)
+        raise
+    compose("unpause", "manager")
+    run_stage("recover", 180)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("artifacts", type=Path, help="directory with the three Nova v0.3.0 release files")
@@ -221,7 +251,13 @@ def main():
         "--confirmations", type=Path, nargs=2, metavar=("GUIDE", "TYPESCRIPT"),
         help="exercise delayed and failed requests with the guide and a local TypeScript package",
     )
+    mode.add_argument(
+        "--deposit-recovery", nargs=2, metavar=("WALLET", "SHA256"),
+        help="test a submitted deposit timeout with a local Nova wallet and its expected SHA-256",
+    )
     args = parser.parse_args()
+    if args.deposit_recovery and args.stop_authority:
+        parser.error("--deposit-recovery needs a running authority service")
     if args.confirmations and args.stop_authority:
         parser.error("--confirmations needs a running authority service")
     two_apps = args.multi_app or args.allowlists
@@ -272,8 +308,10 @@ def main():
         entry = ["-c", "import sys, wallet; wallet.check_chain(*sys.argv[1:])"]
     else:
         account = config["services"]["deployer"]["environment"]["PRIVATE_KEY"]
-        payload = wallet_payload(args.artifacts, account, erc20=use_token, reports=args.reports)
-        entry = [script]
+        payload = wallet_payload(
+            args.artifacts, account, erc20=use_token, reports=args.reports, recovery=args.deposit_recovery,
+        )
+        entry = ["deposit_recovery.py", "setup"] if args.deposit_recovery else [script]
     preflight(config, project)
     if has_resources(project):
         raise RuntimeError(f"Compose project {project} already exists")
@@ -312,6 +350,8 @@ def main():
             stage=("Anvil check" if args.confirmations else "Nova wallet test", wallet_timeout),
             payload=payload,
         )
+        if args.deposit_recovery:
+            recover_deposit(compose)
         if args.confirmations:
             print("Checking registration and deployment confirmations", flush=True)
             node_timeout = 650
@@ -341,6 +381,9 @@ def main():
             print(message, file=sys.stderr, flush=True)
         else:
             print(f"Removed {project}", flush=True)
+    if args.deposit_recovery:
+        print("PASS: recovered one timed-out ETH deposit by request ID and reconciled fees")
+        return
     if args.confirmations:
         print("PASS: delayed confirmation, rejected registration and failed deployment")
         return
