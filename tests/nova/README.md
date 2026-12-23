@@ -54,7 +54,7 @@ The default ETH scenario checks the UTF-8 byte limit on `--invoice-id` with the 
 
 Bob's pending balance must increase by the withdrawal plus any unused portion of the 100 wei request fee. The test checks the claim receipt and verifies that the public balance increase plus gas equals the entire pending amount, including earlier fee refunds. Pending claims must then be zero. A second claim must report that there is nothing to claim.
 
-A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for either two-app mode. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
+A successful run ends with a `PASS` line and exit code 0. Startup is limited to 180 seconds. The wallet timeout is 300 seconds for a single asset, 600 seconds for `--mixed` and 900 seconds for `--reports` or either two-app mode. On success or failure, the runner takes down its own project and checks for remaining containers, networks and volumes. If Docker becomes unavailable during cleanup, use the printed project name to identify the resources before removing them.
 
 ## Verify balance and transaction reports
 
