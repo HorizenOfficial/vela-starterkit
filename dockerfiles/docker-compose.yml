@@ -14,7 +14,7 @@ volumes:
   vela-skit-deploy-data:
   vela-skit-subgraph-postgres:
   vela-skit-subgraph-ipfs:
-  # Shared between manager (writer) and authorityservice (reader). The image only
+  # The Authority Service writes WASM files for the Manager to read. The image only
   # declares an anonymous VOLUME for /shared-data, which docker assigns per-container,
   # so the two services would otherwise NOT see the same directory. Pin a named volume.
   vela-skit-shared-data:
