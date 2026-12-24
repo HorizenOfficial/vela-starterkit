@@ -654,7 +654,7 @@ Only the chain RPC (port 8545), authority service (port 8081), and subgraph quer
 |--------|---------|
 | `vela-skit-manager-data` | Manager LevelDB (versioned state) |
 | `vela-skit-manager-reports` | Deanonymization reports (shared with authority service) |
-| `vela-skit-shared-data` | Shared `/shared-data` directory written by the manager and read by the authority service (a named volume is pinned because the image otherwise declares an anonymous per-container volume) |
+| `vela-skit-shared-data` | The Authority Service saves uploaded WASM files in `/shared-data/artifacts/blobs`. The Manager reads them during deployment. Both services must mount the same volume at `/shared-data`. |
 | `vela-skit-chain-data` | Anvil blockchain data |
 | `vela-skit-logs` | Centralized log files |
 | `vela-skit-deploy-data` | Deployed contract addresses (shared across services) |
