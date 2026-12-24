@@ -308,9 +308,17 @@ A request ID confirms submission. Wait for status `0n` on the matching `RequestC
 Both SDK methods take the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). The helper makes up to 60 checks, two seconds apart. If it times out, keep the receipt and call the helper again with the same arguments to resume polling without submitting a second transaction.
 
 ```typescript
+type Submission = Awaited<ReturnType<VelaClient["submitRequestAndWaitForRequestId"]>>;
+
+export class ConfirmationTimeout extends Error {
+  constructor(readonly receipt: Submission) {
+    super(`Still waiting for request ${receipt.requestId}`);
+  }
+}
+
 export async function waitForSuccess(
   client: VelaClient,
-  receipt: Awaited<ReturnType<VelaClient["submitRequestAndWaitForRequestId"]>>,
+  receipt: Submission,
   kind: "request" | "deploy" = "request",
 ) {
   const { requestId, transactionReceipt: { blockNumber } } = receipt;
@@ -328,13 +336,23 @@ export async function waitForSuccess(
       return result;
     }
   }
-  throw new Error(`Still waiting for request ${requestId}`);
+  throw new ConfirmationTimeout(receipt);
 }
 ```
 
 For example, deposit 1.234567 USDC and pay 0.654321 USDC using a six-decimal test token. With initially empty accounts, the sender ends up with 0.580246 private USDC and the recipient with 0.654321.
 
 ```typescript
+export class PaymentTimeout extends ConfirmationTimeout {
+  constructor(
+    receipt: Submission,
+    readonly stage: "deposit" | "transfer",
+    readonly resume: () => ReturnType<typeof waitForSuccess>,
+  ) {
+    super(receipt);
+  }
+}
+
 export async function payWithTestUsdc(
   client: VelaClient, applicationId: bigint, recipient: string,
   usdcAddress: string, maxFee: bigint,
@@ -342,14 +360,48 @@ export async function payWithTestUsdc(
   const funding = await deposit(
     client, applicationId, usdcAddress, parseUnits("1.234567", 6), maxFee,
   );
-  await waitForSuccess(client, funding);
+  let payment: Promise<Submission> | undefined;
 
-  const payment = await privateTransfer(
-    client, applicationId, recipient, usdcAddress, parseUnits("0.654321", 6), maxFee, "INV-2025-001",
-  );
-  return waitForSuccess(client, payment);
+  async function finish(): ReturnType<typeof waitForSuccess> {
+    try {
+      if (!payment) {
+        await waitForSuccess(client, funding);
+        // Share the submission even if two callers resume the same deposit.
+        payment ??= privateTransfer(
+          client, applicationId, recipient, usdcAddress, parseUnits("0.654321", 6),
+          maxFee, "INV-2025-001",
+        );
+      }
+      return await waitForSuccess(client, await payment);
+    } catch (error) {
+      if (!(error instanceof ConfirmationTimeout)) throw error;
+      const stage = error.receipt === funding ? "deposit" : "transfer";
+      throw new PaymentTimeout(error.receipt, stage, finish);
+    }
+  }
+
+  return finish();
 }
 ```
+
+Calling `payWithTestUsdc` again starts a new payment. On a polling timeout, keep the `PaymentTimeout` object and call `resume()` on it. If the deposit is pending, this waits for its original ID and submits the transfer only after successful funding. If the transfer is pending, this only checks that transfer. A confirmed rejection still throws a regular error.
+
+For example, the caller can allow one more polling window. A further timeout exposes the current stage and receipt again.
+
+```typescript
+import { payWithTestUsdc, PaymentTimeout } from "./payments.js";
+
+const result = await payWithTestUsdc(
+  client, applicationId, recipient, usdcAddress, maxFee,
+).catch((error: unknown) => {
+  if (!(error instanceof PaymentTimeout)) throw error;
+  console.log("Pending", error.stage, error.receipt.requestId);
+  return error.resume();
+});
+console.log("Payment confirmed", result.requestId);
+```
+
+This example keeps the continuation in memory. It does not survive a page reload. After a reload, check the original requests before starting another payment.
 
 For ETH, pass `ETH_TOKEN` to both functions and use `parseEther` from ethers, for example `parseEther("1")` for the deposit and `parseEther("0.6")` for the payment.
 
