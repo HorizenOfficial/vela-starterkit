@@ -305,10 +305,16 @@ enum RequestType {
 
 A request ID confirms submission. Wait for status `0n` on the matching `RequestCompleted` event before using a registered key or spending a deposit. For deployments, pass `"deploy"` to check `DeployRequestCompleted` instead. Filter by `receipt.requestId` and leave the application ID filter unset. Use `result.applicationId` only after the matching completion reports status `0n`.
 
-Both SDK methods take the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). The helper makes up to 60 checks, two seconds apart. If it times out, keep the receipt and call the helper again with the same arguments to resume polling without submitting a second transaction.
+Both SDK methods take the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). The helper makes up to 60 checks, two seconds apart. If polling times out or the event lookup throws, keep the receipt. Check the cause of any lookup error before calling the helper again with the same arguments. This resumes polling without submitting a second transaction.
 
 ```typescript
 type Submission = Awaited<ReturnType<VelaClient["submitRequestAndWaitForRequestId"]>>;
+
+export class ConfirmationInterrupted extends Error {
+  constructor(readonly receipt: Submission, cause: unknown) {
+    super(`Could not check request ${receipt.requestId}`, { cause });
+  }
+}
 
 export class ConfirmationTimeout extends Error {
   constructor(readonly receipt: Submission) {
@@ -326,9 +332,14 @@ export async function waitForSuccess(
     if (attempt > 0) {
       await new Promise(resolve => setTimeout(resolve, 2000));
     }
-    const result = kind === "deploy"
-      ? await client.getDeployRequestCompletedEvent(undefined, requestId, undefined, blockNumber)
-      : await client.getRequestCompletedEvent(requestId, undefined, blockNumber);
+    let result;
+    try {
+      result = kind === "deploy"
+        ? await client.getDeployRequestCompletedEvent(undefined, requestId, undefined, blockNumber)
+        : await client.getRequestCompletedEvent(requestId, undefined, blockNumber);
+    } catch (cause) {
+      throw new ConfirmationInterrupted(receipt, cause);
+    }
     if (result) {
       if (result.status !== 0n) {
         throw new Error(`Request ${requestId} failed (${result.errorCode}): ${result.errorMessage}`);
@@ -343,11 +354,24 @@ export async function waitForSuccess(
 For example, deposit 1.234567 USDC and pay 0.654321 USDC using a six-decimal test token. With initially empty accounts, the sender ends up with 0.580246 private USDC and the recipient with 0.654321.
 
 ```typescript
+type PaymentStage = "deposit" | "transfer";
+type ResumePayment = () => ReturnType<typeof waitForSuccess>;
+
+export class PaymentInterrupted extends ConfirmationInterrupted {
+  constructor(
+    error: ConfirmationInterrupted,
+    readonly stage: PaymentStage,
+    readonly resume: ResumePayment,
+  ) {
+    super(error.receipt, error.cause);
+  }
+}
+
 export class PaymentTimeout extends ConfirmationTimeout {
   constructor(
     receipt: Submission,
-    readonly stage: "deposit" | "transfer",
-    readonly resume: () => ReturnType<typeof waitForSuccess>,
+    readonly stage: PaymentStage,
+    readonly resume: ResumePayment,
   ) {
     super(receipt);
   }
@@ -362,38 +386,55 @@ export async function payWithTestUsdc(
   );
   let payment: Promise<Submission> | undefined;
 
-  async function finish(): ReturnType<typeof waitForSuccess> {
+  async function confirm(stage: PaymentStage, receipt: Submission) {
     try {
-      if (!payment) {
-        await waitForSuccess(client, funding);
-        // Share the submission even if two callers resume the same deposit.
-        payment ??= privateTransfer(
-          client, applicationId, recipient, usdcAddress, parseUnits("0.654321", 6),
-          maxFee, "INV-2025-001",
-        );
-      }
-      return await waitForSuccess(client, await payment);
+      return await waitForSuccess(client, receipt);
     } catch (error) {
-      if (!(error instanceof ConfirmationTimeout)) throw error;
-      const stage = error.receipt === funding ? "deposit" : "transfer";
-      throw new PaymentTimeout(error.receipt, stage, finish);
+      if (error instanceof ConfirmationTimeout) {
+        throw new PaymentTimeout(receipt, stage, finish);
+      }
+      if (error instanceof ConfirmationInterrupted) {
+        throw new PaymentInterrupted(error, stage, finish);
+      }
+      throw error;
     }
+  }
+
+  async function finish(): ReturnType<typeof waitForSuccess> {
+    if (!payment) {
+      await confirm("deposit", funding);
+      // Share the submission even if two callers resume the same deposit.
+      payment ??= privateTransfer(
+        client, applicationId, recipient, usdcAddress, parseUnits("0.654321", 6),
+        maxFee, "INV-2025-001",
+      );
+    }
+    return confirm("transfer", await payment);
   }
 
   return finish();
 }
 ```
 
-Calling `payWithTestUsdc` again starts a new payment. On a polling timeout, keep the `PaymentTimeout` object and call `resume()` on it. If the deposit is pending, this waits for its original ID and submits the transfer only after successful funding. If the transfer is pending, this only checks that transfer. A confirmed rejection still throws a regular error.
+Calling `payWithTestUsdc` again starts a new payment. Keep the error and use its `resume()` function if confirmation stops after submission.
 
-For example, the caller can allow one more polling window. A further timeout exposes the current stage and receipt again.
+- `PaymentTimeout` means the polling window ended without a matching event.
+- `PaymentInterrupted` means the event lookup threw an error. Inspect `error.cause` before deciding whether to resume. For a lost connection, reconnect to the original network and account first.
+
+Both errors retain the current stage and receipt. Resuming a deposit waits for the original request before submitting the transfer. Resuming a transfer only checks its original ID. A confirmed rejection or an error during submission propagates separately. If submission failed without a receipt, check the transaction before trying again.
+
+This caller allows one more polling window after a timeout. It passes an interrupted lookup back to the UI so the user can resume when the connection is restored.
 
 ```typescript
-import { payWithTestUsdc, PaymentTimeout } from "./payments.js";
+import { payWithTestUsdc, PaymentTimeout, PaymentInterrupted } from "./payments.js";
 
 const result = await payWithTestUsdc(
   client, applicationId, recipient, usdcAddress, maxFee,
 ).catch((error: unknown) => {
+  if (error instanceof PaymentInterrupted) {
+    console.error("Confirmation interrupted", error.stage, error.receipt.requestId, error.cause);
+    throw error;
+  }
   if (!(error instanceof PaymentTimeout)) throw error;
   console.log("Pending", error.stage, error.receipt.requestId);
   return error.resume();
@@ -411,7 +452,7 @@ Requests are also not processed in global submission order: each application has
 
 ### Error Codes
 
-`ErrorCode` mirrors the contracts' `Structs.ErrorCode`. When present, `RequestResult.errorCode` is a `bigint` and the subgraph's `errorCode` is a `number`; compare with e.g. `Number(result.errorCode) === ErrorCode.WRONG_KEY_SENT`.
+The browser SDK at 0.2.0 does not export `ErrorCode`. Define the enum below locally to match the contract's `Structs.ErrorCode`. When present, `RequestResult.errorCode` is a `bigint` and the subgraph's `errorCode` is a `number`. For example, compare `Number(result.errorCode) === ErrorCode.WRONG_KEY_SENT`.
 
 ```typescript
 enum ErrorCode {
@@ -769,8 +810,9 @@ import {
 
 | Export | Description |
 |--------|-------------|
-| `RequestType` | `DEPLOYAPP`, `PROCESS`, `DEANONYMIZATION`, `ASSOCIATEKEY`, `TRUSTPROCESS` (see [Request Types](#request-types)) |
-| `ErrorCode` | Mirrors `Structs.ErrorCode` (see [Error Codes](#error-codes)) |
+| `RequestType` | `DEPLOYAPP`, `PROCESS`, `DEANONYMIZATION`, `ASSOCIATEKEY` |
+
+For the additional contract value `TRUSTPROCESS` and the local `ErrorCode` enum, see [Request Types](#request-types) and [Error Codes](#error-codes).
 
 ### Crypto Exports
 
