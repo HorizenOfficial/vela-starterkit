@@ -1,4 +1,4 @@
-// Exercise the unmodified guide through two real polling timeouts on local Anvil.
+// Exercise the unmodified guide through polling timeouts or lost RPC responses on local Anvil.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
@@ -12,7 +12,9 @@ import {
 import { localAdmin, rpc, upload } from "./nova_client.mjs";
 import { PaymentTimeout, payWithTestUsdc, waitForSuccess } from "./payments.js";
 
-const [processor, auth] = process.argv.slice(2);
+const [processor, auth, mode] = process.argv.slice(2);
+const rpcRecovery = mode === "rpc";
+let disconnect;
 const supply = 10_000_000n;
 const deposit = 1_234_567n;
 const payment = 654_321n;
@@ -208,6 +210,7 @@ async function main() {
     assert.equal(await pending(sender), claim ? 0n : refund);
     assert.equal(await pending(recipient), baseline.bobPending);
     assert.equal(await rpc.getBalance(recipient), baseline.bobBalance);
+    assert.equal(await rpc.getTransactionCount(sender), baseline.nonce + costs.length);
     assert.equal(await rpc.getTransactionCount(sender, "pending"), baseline.nonce + costs.length);
     const gas = costs.reduce((sum, tx) => sum + tx.fee, 0n);
     const spent = baseline.balance - await rpc.getBalance(sender);
@@ -217,7 +220,11 @@ async function main() {
 
   const phases = ["deposit", "transfer"];
   const polls = [0, 0];
-  // Delegate every SDK operation to the live client. Only the local manager is paused.
+  if (rpcRecovery) {
+    const { disconnectConfirmations } = await import("./rpc_disconnect.mjs");
+    disconnect = await disconnectConfirmations(alice, auth, endpoint);
+  }
+  const reader = disconnect?.reader ?? payer;
   const client = {
     async approveToken(address, amount) {
       stage = "approve";
@@ -242,7 +249,7 @@ async function main() {
       assert.equal(args[4], index ? ETH_TOKEN : usdc);
       assert.equal(args[5], index ? 0n : deposit);
       assert.equal(args[6], budget);
-      await checkpoint(phase + ".ready", phase + ".submit");
+      if (!rpcRecovery) await checkpoint(phase + ".ready", phase + ".submit");
       const receipt = await payer.submitRequestAndWaitForRequestId(...args);
       const tx = receipt.transactionReceipt;
       assert.equal(tx.status, 1);
@@ -261,7 +268,7 @@ async function main() {
       assert.equal(upper, undefined);
       assert.equal(lower, requests[i].transactionReceipt.blockNumber);
       polls[i]++;
-      const event = await payer.getRequestCompletedEvent(id, upper, lower);
+      const event = await reader.getRequestCompletedEvent(id, upper, lower);
       if (event) {
         assert.equal(event.requestId, id);
         assert.equal(event.applicationId, app);
@@ -275,22 +282,29 @@ async function main() {
 
   let run = () => payWithTestUsdc(client, app, recipient, usdc, budget);
   for (const [i, phase] of phases.entries()) {
-    let timeout;
+    let interrupted;
     try {
       await run();
     } catch (error) {
-      if (!(error instanceof PaymentTimeout)) throw error;
-      timeout = error;
+      interrupted = error;
     }
-    assert.ok(timeout, "payment finished before the manager resumed");
-    assert.equal(timeout.stage, phase);
-    assert.equal(timeout.receipt, requests[i]);
+    assert.ok(interrupted, "payment completed without the expected interruption");
+    assert.equal(interrupted.stage, phase);
+    assert.equal(interrupted.receipt, requests[i]);
     assert.equal(requests.length, i + 1);
-    assert.equal(polls[i], 60);
     assert.equal(costs.length, i + 2);
-    await verify(phase + " timed out", i);
-    await checkpoint(phase + ".timeout", phase + ".resume");
-    run = timeout.resume;
+    if (rpcRecovery) {
+      const hash = disconnect.checkInterruption(interrupted, requests[i], i + 1);
+      log(phase + " RPC response dropped", { id: requests[i].requestId, completion: hash });
+      // Anvil has already settled the request. Check it before resuming the guide.
+      await verify(phase + " settled before resume", i + 1);
+    } else {
+      assert.ok(interrupted instanceof PaymentTimeout);
+      assert.equal(polls[i], 60);
+      await verify(phase + " timed out", i);
+      await checkpoint(phase + ".timeout", phase + ".resume");
+    }
+    run = interrupted.resume;
   }
   const confirmed = await run();
   assert.equal(confirmed.requestId, requests[1].requestId);
@@ -298,7 +312,8 @@ async function main() {
   assert.equal(confirmed.status, 0n);
   assert.equal(confirmed.applicationFees, fees[1]);
   const original = { ...confirmed };
-  assert.ok(polls.every(n => n > 60));
+  assert.ok(polls.every(n => n > (rpcRecovery ? 1 : 60)));
+  disconnect?.checkDelivery(requests);
   await verify("transfer recovered", 2);
   stage = "claim fee refunds";
   claim = await mined(await payer.claim(ETH_TOKEN, sender));
@@ -308,16 +323,19 @@ async function main() {
   assert.deepEqual({ ...repeated }, original);
   assert.equal(costs.length, 4);
   await verify("after refund and repeated resume", 2);
-  log("PASS USDC recovery", { polls, fees, claimGas: claim.fee, transactions: costs.length });
+  disconnect?.checkDelivery(requests);
+  log(rpcRecovery ? "PASS USDC RPC recovery" : "PASS USDC recovery",
+    { polls, fees, claimGas: claim.fee, transactions: costs.length });
 }
 
 try {
   await main();
 } catch (error) {
   // Never emit wallet material, raw RPC responses or request payloads.
-  const location = error.stack?.match(/(?:usdc_recovery|nova_client)\.mjs:\d+:\d+/)?.[0];
+  const location = error.stack?.match(/(?:usdc_recovery|nova_client|rpc_disconnect)\.mjs:\d+:\d+/)?.[0];
   console.error("FAIL", stage, error.code ?? error.name, location);
   process.exitCode = 1;
 } finally {
+  await disconnect?.close();
   rpc.destroy();
 }

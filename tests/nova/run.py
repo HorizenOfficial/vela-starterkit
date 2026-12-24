@@ -260,6 +260,10 @@ def main():
         help="resume a mock USDC payment after deposit and transfer timeouts with the TypeScript guide",
     )
     mode.add_argument(
+        "--usdc-rpc-recovery", type=Path, nargs=2, metavar=("GUIDE", "TYPESCRIPT"),
+        help="resume a mock USDC payment after RPC disconnects during deposit and transfer confirmation",
+    )
+    mode.add_argument(
         "--deposit-recovery", nargs=2, metavar=("WALLET", "SHA256"),
         help="test a submitted deposit timeout with a local Nova wallet and its expected SHA-256",
     )
@@ -270,7 +274,10 @@ def main():
         parser.error("--confirmations needs a running authority service")
     if args.usdc_recovery and args.stop_authority:
         parser.error("--usdc-recovery needs a running authority service")
-    guide_args = args.confirmations or args.usdc_recovery
+    if args.usdc_rpc_recovery and args.stop_authority:
+        parser.error("--usdc-rpc-recovery needs a running authority service")
+    rpc_recovery = bool(args.usdc_rpc_recovery)
+    guide_args = args.confirmations or args.usdc_recovery or args.usdc_rpc_recovery
     two_apps = args.multi_app or args.allowlists
     use_token = args.erc20 or args.mixed or two_apps
     wallet_timeout = 600 if args.mixed else 300
@@ -313,8 +320,8 @@ def main():
         from confirmations import confirmation_files
 
         wasm = release_files(args.artifacts)["payment_app.wasm"]
-        mock = mock_bytecode(args.artifacts) if args.usdc_recovery else None
-        node_payload = archive_files(confirmation_files(*guide_args, wasm, mock=mock))
+        mock = mock_bytecode(args.artifacts) if args.usdc_recovery or rpc_recovery else None
+        node_payload = archive_files(confirmation_files(*guide_args, wasm, mock=mock, rpc_recovery=rpc_recovery))
         payload = archive_files({"wallet.py": (HERE / "wallet.py").read_bytes()})
         wallet_timeout = 45
         entry = ["-c", "import sys, wallet; wallet.check_chain(*sys.argv[1:])"]
@@ -368,15 +375,23 @@ def main():
             from usdc_recovery import recover_usdc
 
             recover_usdc(compose, node_payload, addresses["PROCESSOR"], addresses["TEEAUTHENTICATOR"])
-        if args.confirmations:
-            print("Checking registration and deployment confirmations", flush=True)
+        if args.confirmations or rpc_recovery:
+            if rpc_recovery:
+                print("Checking USDC recovery after RPC disconnects", flush=True)
+                node_script = "usdc_recovery.mjs"
+                label = "Node USDC RPC recovery test"
+            else:
+                print("Checking registration and deployment confirmations", flush=True)
+                node_script = "confirmations.mjs"
+                label = "Node confirmation test"
             node_timeout = 650
             compose(
                 "exec", "-T", "node-test", "sh", "-ec",
                 f'umask 077; tar -xf -; exec timeout {node_timeout} '
-                'node --experimental-global-webcrypto confirmations.mjs "$@" 2>&1',
+                f'node --experimental-global-webcrypto {node_script} "$@" 2>&1',
                 "test", addresses["PROCESSOR"], addresses["TEEAUTHENTICATOR"],
-                stage=("Node confirmation test", node_timeout), payload=node_payload,
+                *(["rpc"] if rpc_recovery else []),
+                stage=(label, node_timeout), payload=node_payload,
             )
         if args.stop_authority:
             raise RuntimeError("Wallet unexpectedly succeeded during the outage")
@@ -402,6 +417,9 @@ def main():
         return
     if args.usdc_recovery:
         print("PASS: resumed one mock USDC payment after deposit and transfer timeouts")
+        return
+    if rpc_recovery:
+        print("PASS: resumed one mock USDC payment after deposit and transfer RPC disconnects")
         return
     if args.confirmations:
         print("PASS: delayed confirmation, rejected registration and failed deployment")

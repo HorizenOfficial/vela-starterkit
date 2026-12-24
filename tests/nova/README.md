@@ -83,13 +83,13 @@ The submit and recovery stages have separate limits of 60 and 180 seconds. A tim
 
 ## Check delayed and rejected requests
 
-Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/24c707b843d937ed0f17e3b306f370032a93226f/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode and `--usdc-recovery` require Node.
+Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/ac8d4bffbdcb3d42eac1268ea613eeb8c871d7ef/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode, `--usdc-recovery` and `--usdc-rpc-recovery` require Node.
 
 With Node.js, npm and the Nova artifacts available, prepare the dependencies once. These commands use the guide from the linked revision.
 
 ```sh
 mkdir -p ../nova-guide
-git show 24c707b843d937ed0f17e3b306f370032a93226f:docs/3_typescript-client.md > ../nova-guide/guide.md
+git show ac8d4bffbdcb3d42eac1268ea613eeb8c871d7ef:docs/3_typescript-client.md > ../nova-guide/guide.md
 npm install --prefix ../nova-guide --ignore-scripts typescript@5.9.3 @types/node@22.7.5 @horizen/vela-common-ts@0.2.0 ethers@6.18.0
 docker pull node:20-slim
 python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
@@ -128,6 +128,23 @@ After each timeout, the test checks the stage, original receipt and pending stat
 Alice starts with 10 public USDC. One approval and one token transfer into the processor leave 8.765433 public USDC and zero allowance. Bob's public USDC and ETH stay unchanged. The test checks the private events for both wallets and the single receipt for invoice `INV-2025-001`. It verifies each request ID against the on-chain submissions and completions.
 
 The test settles Alice's registration refund before measuring the payment. Each request reserves 100 wei. It checks both application fees, claims the unused ETH and reconciles the public balance against the gas paid for approval, deposit, transfer and claim. A final repeated `resume()` must return the original completion without a new transaction.
+
+## Resume one USDC payment after two RPC disconnects
+
+Use the same [guide setup](#check-delayed-and-rejected-requests) and [MockERC20 binding](#run-with-mock-usdc) as the timeout test. This mode requires the guide to export `PaymentInterrupted`.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
+  --usdc-rpc-recovery ../nova-guide/guide.md ../nova-guide/node_modules/typescript
+```
+
+The Manager keeps running. A loopback HTTP server inside the Node container forwards only the guide's completion lookups to Anvil. For each request ID it waits for the first matching `RequestCompleted` log, records its transaction hash and closes the socket before sending the response.
+
+1. After the deposit disconnect, check the original receipt and stage. Read the chain directly to verify that Alice already has 1.234567 private USDC. Resume the same deposit and submit the transfer once.
+2. After the transfer disconnect, check that Alice already has 0.580246 and Bob has 0.654321 private USDC. Resume the same transfer and match the recovered event to the transaction whose response was lost.
+3. Claim unused fee funds and call `resume()` again. Verify both request IDs, one approval, one token pull, one invoice, unchanged balances and no additional transaction or fee.
+
+The test uses the same custody, gas and fee checks as the timeout case. It exercises an interrupted read after a mined submission. The continuation stays in memory throughout the test.
 
 ## Verify balance and transaction reports
 

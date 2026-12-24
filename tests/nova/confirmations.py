@@ -53,11 +53,14 @@ def compile_guide(guide, typescript):
         return (directory / "payments.js").read_bytes()
 
 
-def confirmation_files(guide, typescript, wasm, *, mock=None):
+def confirmation_files(guide, typescript, wasm, *, mock=None, rpc_recovery=False):
     modules = typescript.resolve().parent
     payments = compile_guide(guide, typescript)
     if mock is not None and not re.search(rb"^export class PaymentTimeout\b", payments, re.M):
-        raise ValueError("--usdc-recovery requires a TypeScript guide exporting PaymentTimeout")
+        mode = "--usdc-rpc-recovery" if rpc_recovery else "--usdc-recovery"
+        raise ValueError(f"{mode} requires a TypeScript guide exporting PaymentTimeout")
+    if rpc_recovery and not re.search(rb"^export class PaymentInterrupted\b", payments, re.M):
+        raise ValueError("--usdc-rpc-recovery requires a TypeScript guide exporting PaymentInterrupted")
     script = "usdc_recovery.mjs" if mock is not None else "confirmations.mjs"
     files = {
         script: Path(__file__).with_name(script).read_bytes(),
@@ -68,6 +71,8 @@ def confirmation_files(guide, typescript, wasm, *, mock=None):
     }
     if mock is not None:
         files["mock.hex"] = mock
+    if rpc_recovery:
+        files["rpc_disconnect.mjs"] = Path(__file__).with_name("rpc_disconnect.mjs").read_bytes()
     # Ship just the browser bundles used by the guide, without mounting the host.
     for name, bundle in (("ethers", "ethers.min.js"), ("@horizen/vela-common-ts", "index.js")):
         prefix = f"node_modules/{name}/"
