@@ -216,7 +216,7 @@ After the last request: sign all entry hashes once with the secp256k1 SigningKey
 return the UpdatePayloads + batch signature + final encrypted ApplicationState + optional DeanonymizationReports
 ```
 
-Each WASM call runs on a fresh guest instance and is bounded by `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s); a guest that exceeds it is interrupted and the request fails on-chain with `WASM_INTERNAL` (`guest execution timed out`). A new state larger than `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB) fails the request with `REQUEST_FUNC_FAILED` (`APP_STATE_TOO_LARGE`) and leaves the state unchanged. See [4.9](#49-application-side-constraints).
+Each WASM call runs on a fresh guest instance. All guest operations in one request share the same `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` budget (default 10 s). If the guest exhausts this budget, the Executor interrupts it and the request fails on-chain with `WASM_INTERNAL` (`guest execution timed out`). A new state larger than `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB) fails the request with `REQUEST_FUNC_FAILED` (`APP_STATE_TOO_LARGE`) and leaves the state unchanged. See [4.9](#49-application-side-constraints).
 
 ---
 
@@ -573,7 +573,7 @@ When the request type is `DEANONYMIZATION` (value 2), the Executor calls `proces
 - **Stateless execution**: Every guest call runs on a fresh instance, so globals are reset on every call. All state must be serialized/deserialized each call and passed through the state parameter.
 - **Determinism**: Results must be deterministic for the same inputs. Avoid `time.Now()`, random number generation, or other non-deterministic operations.
 - **Allowed host imports**: Only these WASI imports may be declared: `args_get`, `args_sizes_get`, `clock_time_get`, `environ_get`, `environ_sizes_get`, `fd_write`, `proc_exit`, `random_get` (what TinyGo emits for a guest that does no I/O). A module declaring anything else is refused at deploy — e.g. linking `time.Sleep` anywhere reachable imports `poll_oneoff`.
-- **Execution time**: Each guest operation must finish within `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s), or it is interrupted and the request fails.
+- **Execution time** — Loading the module, handling a deposit and processing the request all count toward the same [guest timeout](#81-executor-environment-variables). Each request in a batch gets its own guest budget.
 - **Memory**: Guest linear memory is capped by `EXECUTOR_MAX_GUEST_MEMORY_BYTES` (default and maximum 2 GiB). Implement `allocate`/`deallocate` in your `utils` package. The host manages memory lifecycle via these exports.
 - **State size**: The application state is capped by `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB), before and after each call.
 - **No panics**: Explicit panics, index-out-of-range, nil dereference and out-of-memory bypass `recover()` and reach the host as a trap. Check inputs and return the `Error` field instead.
@@ -691,10 +691,12 @@ Only the chain RPC (port 8545), authority service (port 8081), and subgraph quer
 | `EXECUTOR_MIN_FEE_PER_REQUEST` | Minimum fee enforced per request |
 | `EXECUTOR_MAX_APP_STATE_SIZE` | Max application state size in bytes, before and after each guest call (default 10 MiB, `0` = no limit) |
 | `EXECUTOR_MAX_GUEST_MEMORY_BYTES` | Max linear memory per WASM guest in bytes (`0` = default 2 GiB, which is also the maximum) |
-| `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` | Wall-clock limit for one guest operation in ms (`0` = default 10000, max 300000). Must stay at least 3 s below `MANAGER_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC`, or the executor refuses the manager at handshake |
+| `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` | Wall-clock limit in ms for all guest operations in one request (`0` = default 10000, max 300000). The Manager timeout further limits this value. |
 | `EXECUTOR_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC` | Executor-side request timeout |
 | `LOG_SERVER_IP_HOST` | Log server IP (points to Manager) |
 | `EXECUTOR_LOG_*` | Logging configuration (kind, console, file, level, color) |
+
+During the handshake, the Executor requires the effective guest timeout to be **more than 3 s below** `MANAGER_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC`. This leaves 2 s for the reply and a 1 s safety margin. With the default 30 s Manager timeout, the largest accepted value is `26999` ms. Setting `27000` ms fails the handshake.
 
 ### 8.2 Manager Environment Variables
 
@@ -706,7 +708,7 @@ Only the chain RPC (port 8545), authority service (port 8081), and subgraph quer
 | `MANAGER_DATA_FOLDER` | Path for LevelDB storage (default: `/data`) |
 | `MANAGER_REPORTS_FOLDER` | Path for deanonymization reports (default: `/reports`) |
 | `MANAGER_ADMIN_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC` | Admin request timeout |
-| `MANAGER_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC` | Executor communication timeout (default 30 s); also the execution budget for a whole batch |
+| `MANAGER_COMMUNICATION_PARAMS_REQUEST_TIMEOUT_SEC` | Timeout for a call to the Executor (default 30 s). A batch shares this deadline across all its requests. |
 | `BLOCKCHAIN_POLLING_INTERVAL` | Seconds between blockchain polls |
 | `MAX_BATCH_SIZE` | Max number of requests of one application fetched and processed per poll (default 5, must be > 0) |
 | `REORG_TIMEOUT` | Wait time for chain reorganization stabilization |
