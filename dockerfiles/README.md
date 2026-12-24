@@ -38,9 +38,11 @@ It starts a dev chain using [Foundry Anvil](https://getfoundry.sh/anvil/overview
 
 - **Restart without deleting volumes**: the deployer detects existing contracts and skips deployment. Fast restart.
 - **Chain data deleted** (`docker volume rm dockerfiles_vela-skit-chain-data`): the deployer detects contracts are missing from the chain and redeploys.
-- **Deploy data deleted** (`docker volume rm dockerfiles_vela-skit-deploy-data`): the deployer redeploys (same addresses since Anvil is deterministic with the same nonce).
+- **Deploy data deleted** (`docker volume rm dockerfiles_vela-skit-deploy-data`) — The deployer redeploys the contracts. If you keep the chain volume, Anvil retains the deployer’s nonce, so contract addresses can change.
 - **Contracts modified**: rebuild the deployer image, delete both volumes, and restart.
 - **Upgrading from a previous Vela version**: run `docker compose down -v` before `docker compose up`. Otherwise the deployer finds the old contracts on the existing chain, skips deployment, and the new Manager and Executor run against the old contracts.
+
+After redeployment, [read the current addresses](#configure-both-wallets) from `/deploy-data/deployed_addresses.env` and update `ProcessorAddress` and `TeeAuthenticatorAddress` in both wallets’ `wallet.conf` files. If the Processor address changed, [deploy the app and register both wallets](#deploy-once-and-register-both-wallets) on the new Processor. Use the resulting `ApplicationID` in both wallets.
 
 ## Make a private ETH transfer with Nova
 
@@ -48,7 +50,7 @@ Alice deploys the app and deposits 1 ETH. Bob joins the same app to receive 0.5 
 
 ### Configure both wallets
 
-From `dockerfiles/`, read the proxy addresses for this deployment:
+From `dockerfiles/`, run the following command to read the current contract addresses.
 
 ```bash
 docker compose exec -T manager grep -E '^CHAIN_(PROCESSOR|TEEAUTHENTICATOR)_ADDRESS=' /deploy-data/deployed_addresses.env
