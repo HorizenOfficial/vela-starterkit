@@ -38,7 +38,7 @@ services:
       - LOG_SERVER_IP_HOST
       - EXECUTOR_FUEL_PRICE_PER_UNIT
       - EXECUTOR_MIN_FEE_PER_REQUEST
-      # Optional guest limits; unset = executor defaults (10 MiB state, 2 GiB memory, 10 s per guest operation)
+      # Optional guest limits; unset = executor defaults (10 MiB state, 2 GiB memory, 10 s of guest execution per request)
       - EXECUTOR_MAX_APP_STATE_SIZE
       - EXECUTOR_MAX_GUEST_MEMORY_BYTES
       - EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS

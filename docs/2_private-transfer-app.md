@@ -737,7 +737,7 @@ Since your code compiles with TinyGo (not standard Go), keep these limitations i
 | **Determinism required** | No `time.Now()`, no random numbers — same inputs must produce same outputs |
 | **Stateless execution** | Every call runs on a fresh instance, so globals are reset on every call; everything goes through the state parameter |
 | **Allowed host imports** | Only the WASI imports TinyGo emits for a guest with no I/O are accepted; anything else (e.g. `poll_oneoff`, pulled in by `time.Sleep`) is refused at deploy |
-| **Execution limits** | Each guest operation must finish within `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s); memory is capped at 2 GiB and app state at `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB) |
+| **Execution limits** | All guest operations in a request share `EXECUTOR_GUEST_EXECUTION_TIMEOUT_MS` (default 10 s). Memory is capped at 2 GiB and app state at `EXECUTOR_MAX_APP_STATE_SIZE` (default 10 MiB) |
 | **No panics** | Panics, index-out-of-range and nil dereferences bypass `recover()` and trap; validate inputs and return the `Error` field instead |
 | **JSON serialization** | `encoding/json` works. Keep state structures simple |
 | **Logging** | Use `utils.LogError/Warn/Info/Debug/Trace` — writes to stdout with level prefixes (ERR/WRN/INF/DBG/TRC), captured by host via WASI pipe |
