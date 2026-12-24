@@ -4,13 +4,12 @@ import json
 import re
 import sys
 import time
-from collections import Counter
 from pathlib import Path
 
 from erc20 import NATIVE, check, read
 from wallet import (
     ACCOUNT, ETH, check_chain, claim, cli, events, pending, private_balance, rpc, run_wallet,
-    select_wallet, setup_wallets, transaction_cost,
+    select_wallet, setup_wallets, transaction_cost, verify_payment_events,
 )
 
 BUDGET = 100
@@ -62,20 +61,7 @@ def timeout_id(result):
 
 
 def verify_events(state, data, complete):
-    request = state["request"]
-    for field in ("requestSubmitteds", "requestCompleteds", "userEvents"):
-        expected = Counter(row["requestId"] for row in state["before"][field])
-        if request in expected:
-            raise SystemExit("The deposit request ID already existed before submission")
-        actual = Counter(row["requestId"] for row in data[field])
-        # The subgraph can trail the receipt while processing is paused.
-        if complete or (field == "requestSubmitteds" and request in actual):
-            expected[request] += 1
-        check(field, actual, expected)
-    if complete:
-        row = next(row for row in data["requestCompleteds"] if row["requestId"] == request)
-        check("request status", (row["status"], row["errorCode"]), (0, 0))
-        return int(row["applicationFees"])
+    return verify_payment_events(state["before"], data, state["request"], complete=complete)
 
 
 def wait_index(state):

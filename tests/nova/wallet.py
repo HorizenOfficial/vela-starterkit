@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections import Counter
 from decimal import Decimal
 from http.client import HTTPException
 from pathlib import Path
@@ -84,31 +85,51 @@ def submitted(data):
     return {row["requestId"] for row in data["requestSubmitteds"]}
 
 
+def verify_payment_events(before, data, request_id, *, user_count=1, complete=True):
+    """Match the exact change in event counts, including repeated rows with the same ID."""
+    for field in ("requestSubmitteds", "requestCompleteds", "userEvents"):
+        expected = Counter(row["requestId"] for row in before[field])
+        if request_id in expected:
+            raise SystemExit("Payment request ID already existed before submission")
+        actual = Counter(row["requestId"] for row in data[field])
+        if complete:
+            expected[request_id] += user_count if field == "userEvents" else 1
+        elif field == "requestSubmitteds" and request_id in actual:
+            # During a timeout the subgraph may still trail the mined submission.
+            expected[request_id] += 1
+        if actual != expected:
+            raise SystemExit(f"Unexpected {field} counts for payment {request_id}")
+    if complete:
+        row = next(row for row in data["requestCompleteds"] if row["requestId"] == request_id)
+        if row["status"] != 0 or row["errorCode"] != 0:
+            raise SystemExit(f"Payment request {request_id} failed")
+        return int(row["applicationFees"])
+
+
 def verify_request(app, command, *args, expected, invoice_receipt=None):
-    previous = submitted(events(app))
+    before = events(app)
+    previous = submitted(before)
     cli(command, *args, expected=expected)
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
         data = events(app)
         new = submitted(data) - previous
-        matches = [row for row in data["requestCompleteds"] if row["requestId"] in new]
-        if len(new) == len(matches) == 1:
-            completion = matches[0]
-            request_id = completion["requestId"]
+        if len(new) > 1:
+            raise SystemExit(f"Unexpected extra submission for {command}")
+        if any(row["requestId"] in new for row in data["requestCompleteds"]):
+            request_id = new.pop()
             if not re.fullmatch(r"0x[0-9a-fA-F]{64}", request_id):
                 raise SystemExit(f"Invalid {command} request ID")
-            if completion["status"] != 0 or completion["errorCode"] != 0:
-                raise SystemExit(f"{command} request failed")
-            user_events = [row for row in data["userEvents"] if row["requestId"] == request_id]
+            users = 2 if command == "privatetransfer" else 1
+            fee = verify_payment_events(before, data, request_id, user_count=users)
             if invoice_receipt is not None:
                 receipts = [row["eventSubType"] for row in data["appEvents"] if row["requestId"] == request_id]
-                if receipts != [invoice_receipt] or len(user_events) != 2:
-                    raise SystemExit("Expected the invoice receipt and both private transfer events")
-            if user_events:
-                print("RequestCompleted", request_id, "status=0 errorCode=0")
-                return int(completion["applicationFees"])
+                if receipts != [invoice_receipt]:
+                    raise SystemExit("Expected one matching invoice receipt")
+            print("RequestCompleted", request_id, "status=0 errorCode=0")
+            return fee
         time.sleep(2)
-    raise SystemExit("No unique matching submission, completion and user event within 30s")
+    raise SystemExit(f"No matching {command} submission and completion within 30s")
 
 
 def withdraw(app, address, value, *token_args):
