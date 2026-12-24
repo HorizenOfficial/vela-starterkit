@@ -1,0 +1,323 @@
+// Exercise the unmodified guide through two real polling timeouts on local Anvil.
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+import {
+  Contract, ContractFactory, Wallet, getAddress, parseEther, solidityPackedKeccak256, toQuantity, toUtf8Bytes,
+} from "ethers";
+import {
+  ETH_TOKEN, PROTOCOL_VERSION, RequestType, VelaClient, bytesToString, exportPublicKeyToHex, hexToBytes,
+} from "@horizen/vela-common-ts";
+import { localAdmin, rpc, upload } from "./nova_client.mjs";
+import { PaymentTimeout, payWithTestUsdc, waitForSuccess } from "./payments.js";
+
+const [processor, auth] = process.argv.slice(2);
+const supply = 10_000_000n;
+const deposit = 1_234_567n;
+const payment = 654_321n;
+const budget = 100n;
+const invoice = "INV-2025-001";
+let stage = "preflight";
+
+async function checkpoint(signal, response) {
+  await writeFile(signal, "");
+  while (!existsSync(response)) await sleep(100);
+}
+
+async function mined(tx) {
+  const receipt = await tx.wait();
+  assert.equal(receipt.status, 1);
+  assert.ok(receipt.fee > 0n);
+  return receipt;
+}
+
+async function deployToken(admin, endpoint, owner) {
+  const factory = new ContractFactory([
+    "constructor(string,string,uint8)",
+    "function decimals() view returns (uint8)",
+    "function mint(address,uint256)",
+    "function balanceOf(address) view returns (uint256)",
+    "function allowance(address,address) view returns (uint256)",
+    "event Approval(address indexed owner,address indexed spender,uint256 value)",
+    "event Transfer(address indexed from,address indexed to,uint256 value)",
+  ], (await readFile("mock.hex", "utf8")).trim(), admin);
+  const token = await factory.deploy("Test USD Coin", "USDC", 6);
+  await token.waitForDeployment();
+  assert.equal(await token.decimals(), 6n);
+  const list = new Contract(await endpoint.tokenAllowlist(), [
+    "function addAllowedToken(address)",
+    "function isAllowedToken(address) view returns (bool)",
+  ], admin);
+  await mined(await list.addAllowedToken(token.target));
+  assert.equal(await list.isAllowedToken(token.target), true);
+  await mined(await token.mint(owner, supply));
+  return token;
+}
+
+async function register(signer, app) {
+  const client = new VelaClient(signer, false, auth, processor);
+  const key = await exportPublicKeyToHex((await client.getSignerKeyPair()).publicKey);
+  const receipt = await client.submitRequestAndWaitForRequestId(
+    PROTOCOL_VERSION, app, RequestType.ASSOCIATEKEY, hexToBytes(key), ETH_TOKEN, 0n, budget,
+  );
+  const event = await waitForSuccess(client, receipt);
+  assert.equal(event.requestId, receipt.requestId);
+  assert.equal(event.applicationId, app);
+  return client;
+}
+
+async function main() {
+  const admin = await localAdmin();
+  const endpoint = new Contract(processor, [
+    "function tokenAllowlist() view returns (address)",
+    "function minFeePerRequest() view returns (uint256)",
+    "function appCustody(uint64,address) view returns (uint256)",
+    "function totalAppCustody(address) view returns (uint256)",
+    "function totalPendingClaims(address) view returns (uint256)",
+    "event RequestSubmitted(uint64 indexed app,bytes32 indexed id,address indexed sender,address facilitator)",
+    "event RequestCompleted(uint64 indexed app,bytes32 indexed id,uint256 fee,uint8 status,uint8 code,string message)",
+    "event UserEvent(uint64 indexed app,bytes32 indexed id,bytes32 indexed subType,bytes data)",
+    "event AppEvent(uint64 indexed app,bytes32 indexed id,bytes32 indexed subType,bytes data)",
+  ], rpc);
+  const alice = Wallet.createRandom().connect(rpc);
+  const bob = Wallet.createRandom().connect(rpc);
+  for (const wallet of [alice, bob]) {
+    await rpc.send("anvil_setBalance", [wallet.address, toQuantity(parseEther("5"))]);
+  }
+  const sender = alice.address;
+  const recipient = bob.address;
+  stage = "deploy mock USDC";
+  const token = await deployToken(admin, endpoint, sender);
+  const usdc = token.target;
+  stage = "deploy payment app";
+  const deployer = new VelaClient(admin, false, auth, processor);
+  // The payment WASM looks up allowed tokens by their lowercase hex address.
+  const deployment = await deployer.submitDeployRequestAndWaitForRequestId(
+    PROTOCOL_VERSION, budget, await upload(), { allowedTokens: [usdc.toLowerCase()] },
+  );
+  const active = await waitForSuccess(deployer, deployment, "deploy");
+  const app = active.applicationId;
+  assert.ok(app > 0n);
+  stage = "register wallets";
+  const payer = await register(alice, app);
+  const payee = await register(bob, app);
+  const pending = owner => payer.getPendingClaims(ETH_TOKEN, owner);
+  // Exclude the registration refund from payment accounting.
+  if (await pending(sender)) await mined(await payer.claim(ETH_TOKEN, sender));
+  const baseline = {
+    from: (await rpc.getBlockNumber()) + 1,
+    nonce: await rpc.getTransactionCount(sender),
+    balance: await rpc.getBalance(sender),
+    bobBalance: await rpc.getBalance(recipient),
+    bobPending: await pending(recipient),
+  };
+  assert.equal(await pending(sender), 0n);
+  const minimum = await endpoint.minFeePerRequest();
+  const fees = [35n, 50n].map(n => n > minimum ? n : minimum);
+  assert.ok(fees.every(n => n < budget));
+  const requests = [];
+  const costs = [];
+  let claim;
+  const log = (label, data) => console.log(label, JSON.stringify(data,
+    (_, value) => typeof value === "bigint" ? value.toString() : value));
+
+  async function privateEvents(client, request) {
+    const data = await client.getCurrentUserEvents(
+      undefined, request.transactionReceipt.blockNumber, app, request.requestId, undefined, () => true, false,
+    );
+    return data.map(value => JSON.parse(bytesToString(value)));
+  }
+
+  async function verify(label, completed) {
+    stage = label;
+    const ids = requests.map(r => r.requestId);
+    const settled = ids.slice(0, completed);
+    const logs = name => endpoint.queryFilter(endpoint.filters[name](app), baseline.from);
+    stage = label + " chain events";
+    const submissions = await logs("RequestSubmitted");
+    const results = await logs("RequestCompleted");
+    const users = await logs("UserEvent");
+    const invoices = await logs("AppEvent");
+    assert.deepEqual(submissions.map(e => e.args.id), ids);
+    assert.deepEqual(results.map(e => e.args.id), settled);
+    assert.deepEqual(users.map(e => e.args.id), completed === 2 ? [...settled, ids[1]] : settled);
+    assert.deepEqual(invoices.map(e => e.args.id), settled.slice(1));
+    for (const [i, event] of submissions.entries()) {
+      assert.equal(event.args.sender, sender);
+      assert.equal(event.transactionHash, requests[i].transactionReceipt.hash);
+    }
+    let refund = 0n;
+    for (const [i, event] of results.entries()) {
+      assert.equal(event.args.status, 0n);
+      assert.equal(event.args.code, 0n);
+      assert.equal(event.args.fee, fees[i]);
+      refund += budget - event.args.fee;
+    }
+    stage = label + " wallet events";
+    let alicePrivate = 0n;
+    let bobPrivate = 0n;
+    for (const [i, request] of requests.entries()) {
+      const sent = await privateEvents(payer, request);
+      const received = await privateEvents(payee, request);
+      assert.equal(sent.length, i < completed ? 1 : 0);
+      assert.equal(received.length, i < completed && i === 1 ? 1 : 0);
+      if (i >= completed) continue;
+      for (const event of [...sent, ...received]) {
+        assert.equal(getAddress(event.tokenAddress), usdc);
+        assert.equal(BigInt(event.amount), i ? payment : deposit);
+      }
+      alicePrivate = BigInt(sent[0].balance);
+      assert.equal(sent[0].type, i ? "transfer_sent" : "deposit");
+      assert.equal(alicePrivate, i ? deposit - payment : deposit);
+      if (i === 1) {
+        const credit = received[0];
+        assert.equal(credit.type, "transfer_received");
+        assert.equal(getAddress(sent[0].to), recipient);
+        assert.equal(getAddress(credit.from), sender);
+        assert.equal(credit.nonce, sent[0].nonce);
+        assert.equal(sent[0].invoice_id, invoice);
+        assert.equal(credit.invoice_id, invoice);
+        bobPrivate = BigInt(credit.balance);
+        assert.equal(bobPrivate, payment);
+        const bytes = toUtf8Bytes(invoice);
+        assert.equal(invoices[0].args.subType, solidityPackedKeccak256(
+          ["uint32", "bytes", "address", "address", "uint256", "address"],
+          [bytes.length, bytes, sender, usdc, payment, recipient],
+        ));
+      }
+    }
+
+    assert.equal(alicePrivate + bobPrivate, completed ? deposit : 0n);
+    stage = label + " token checks";
+    const approvals = await token.queryFilter(token.filters.Approval(sender, processor), baseline.from);
+    assert.deepEqual(approvals.map(e => e.args.value), [deposit]);
+    assert.equal(approvals[0].transactionHash, costs[0].hash);
+    const pulls = await token.queryFilter(token.filters.Transfer(sender, processor), baseline.from);
+    assert.deepEqual(pulls.map(e => e.args.value), [deposit]);
+    assert.equal(pulls[0].transactionHash, requests[0].transactionReceipt.hash);
+    assert.equal(await token.balanceOf(sender), supply - deposit);
+    assert.equal(await token.balanceOf(recipient), 0n);
+    assert.equal(await token.allowance(sender, processor), 0n);
+    assert.equal(await token.balanceOf(processor), deposit);
+    assert.equal(await endpoint.appCustody(app, usdc), deposit);
+    assert.equal(await endpoint.totalAppCustody(usdc), deposit);
+    assert.equal(await endpoint.totalPendingClaims(usdc), 0n);
+    assert.equal(await endpoint.appCustody(app, ETH_TOKEN), 0n);
+    stage = label + " fees";
+    assert.equal(await pending(sender), claim ? 0n : refund);
+    assert.equal(await pending(recipient), baseline.bobPending);
+    assert.equal(await rpc.getBalance(recipient), baseline.bobBalance);
+    assert.equal(await rpc.getTransactionCount(sender, "pending"), baseline.nonce + costs.length);
+    const gas = costs.reduce((sum, tx) => sum + tx.fee, 0n);
+    const spent = baseline.balance - await rpc.getBalance(sender);
+    assert.equal(spent, gas + budget * BigInt(ids.length) - (claim ? refund : 0n));
+    log(label, { ids, completed, alicePrivate, bobPrivate, custody: deposit, refund, gas, spent });
+  }
+
+  const phases = ["deposit", "transfer"];
+  const polls = [0, 0];
+  // Delegate every SDK operation to the live client. Only the local manager is paused.
+  const client = {
+    async approveToken(address, amount) {
+      stage = "approve";
+      assert.equal(costs.length, 0);
+      assert.equal(address, usdc);
+      assert.equal(amount, deposit);
+      const tx = await payer.approveToken(address, amount);
+      costs.push(await mined(tx));
+      assert.equal(await token.allowance(sender, processor), deposit);
+      log("approval", { hash: tx.hash, gas: costs[0].fee });
+      return tx;
+    },
+    encryptForTee: data => payer.encryptForTee(data),
+    async submitRequestAndWaitForRequestId(...args) {
+      const index = requests.length;
+      assert.ok(index < 2, "unexpected resubmission");
+      if (index === 1) await verify("deposit recovered", 1);
+      const phase = phases[index];
+      stage = phase + " submission";
+      assert.equal(args[1], app);
+      assert.equal(args[2], RequestType.PROCESS);
+      assert.equal(args[4], index ? ETH_TOKEN : usdc);
+      assert.equal(args[5], index ? 0n : deposit);
+      assert.equal(args[6], budget);
+      await checkpoint(phase + ".ready", phase + ".submit");
+      const receipt = await payer.submitRequestAndWaitForRequestId(...args);
+      const tx = receipt.transactionReceipt;
+      assert.equal(tx.status, 1);
+      assert.equal((await rpc.getTransaction(tx.hash)).value, budget);
+      assert.match(receipt.requestId, /^0x[0-9a-f]{64}$/i);
+      assert.notEqual(receipt.requestId, requests[0]?.requestId);
+      requests.push(receipt);
+      costs.push(tx);
+      log(phase, { id: receipt.requestId, hash: tx.hash, gas: tx.fee });
+      stage = phase + " polling";
+      return receipt;
+    },
+    async getRequestCompletedEvent(id, upper, lower) {
+      const i = requests.findIndex(r => r.requestId === id);
+      assert.notEqual(i, -1);
+      assert.equal(upper, undefined);
+      assert.equal(lower, requests[i].transactionReceipt.blockNumber);
+      polls[i]++;
+      const event = await payer.getRequestCompletedEvent(id, upper, lower);
+      if (event) {
+        assert.equal(event.requestId, id);
+        assert.equal(event.applicationId, app);
+        log(phases[i] + " completion", { id, status: event.status, code: event.errorCode, fee: event.applicationFees });
+        assert.equal(event.status, 0n);
+        assert.equal(event.applicationFees, fees[i]);
+      }
+      return event;
+    },
+  };
+
+  let run = () => payWithTestUsdc(client, app, recipient, usdc, budget);
+  for (const [i, phase] of phases.entries()) {
+    let timeout;
+    try {
+      await run();
+    } catch (error) {
+      if (!(error instanceof PaymentTimeout)) throw error;
+      timeout = error;
+    }
+    assert.ok(timeout, "payment finished before the manager resumed");
+    assert.equal(timeout.stage, phase);
+    assert.equal(timeout.receipt, requests[i]);
+    assert.equal(requests.length, i + 1);
+    assert.equal(polls[i], 60);
+    assert.equal(costs.length, i + 2);
+    await verify(phase + " timed out", i);
+    await checkpoint(phase + ".timeout", phase + ".resume");
+    run = timeout.resume;
+  }
+  const confirmed = await run();
+  assert.equal(confirmed.requestId, requests[1].requestId);
+  assert.equal(confirmed.applicationId, app);
+  assert.equal(confirmed.status, 0n);
+  assert.equal(confirmed.applicationFees, fees[1]);
+  const original = { ...confirmed };
+  assert.ok(polls.every(n => n > 60));
+  await verify("transfer recovered", 2);
+  stage = "claim fee refunds";
+  claim = await mined(await payer.claim(ETH_TOKEN, sender));
+  costs.push(claim);
+  // A second observation after the refund cannot submit anything or charge another fee.
+  const repeated = await run();
+  assert.deepEqual({ ...repeated }, original);
+  assert.equal(costs.length, 4);
+  await verify("after refund and repeated resume", 2);
+  log("PASS USDC recovery", { polls, fees, claimGas: claim.fee, transactions: costs.length });
+}
+
+try {
+  await main();
+} catch (error) {
+  // Never emit wallet material, raw RPC responses or request payloads.
+  const location = error.stack?.match(/(?:usdc_recovery|nova_client)\.mjs:\d+:\d+/)?.[0];
+  console.error("FAIL", stage, error.code ?? error.name, location);
+  process.exitCode = 1;
+} finally {
+  rpc.destroy();
+}

@@ -83,13 +83,13 @@ The submit and recovery stages have separate limits of 60 and 180 seconds. A tim
 
 ## Check delayed and rejected requests
 
-Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/811b6fc7e2d0a0a9a2bf6d470cf0ed4f19fe9b78/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Other modes do not require Node.
+Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/24c707b843d937ed0f17e3b306f370032a93226f/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode and `--usdc-recovery` require Node.
 
 With Node.js, npm and the Nova artifacts available, prepare the dependencies once. These commands use the guide from the linked revision.
 
 ```sh
 mkdir -p ../nova-guide
-git show 811b6fc7e2d0a0a9a2bf6d470cf0ed4f19fe9b78:docs/3_typescript-client.md > ../nova-guide/guide.md
+git show 24c707b843d937ed0f17e3b306f370032a93226f:docs/3_typescript-client.md > ../nova-guide/guide.md
 npm install --prefix ../nova-guide --ignore-scripts typescript@5.9.3 @types/node@22.7.5 @horizen/vela-common-ts@0.2.0 ethers@6.18.0
 docker pull node:20-slim
 python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
@@ -104,6 +104,30 @@ If the guide revision is missing locally, use a checkout of [Starter Kit #12](ht
 - Deposit 1 test ETH. Verify the private balance from the matching user event and check ETH custody on the contract.
 
 Each submission must have a successful transaction receipt and advance the sender's nonce by one. The guide must report failed completions with the same request ID, error code and message as the chain. The Anvil check times out after 45 seconds and the Node test after 650 seconds. Docker allows an additional 30 seconds per step. A timeout identifies the stage and the limit that expired.
+
+## Resume one USDC payment after two timeouts
+
+Use the [guide and local TypeScript dependencies above](#check-delayed-and-rejected-requests) and put the [verified MockERC20 binding](#run-with-mock-usdc) in the artifact directory. This mode needs the guide revision that exports `PaymentTimeout` and its in-memory `resume()` function. It runs on a disposable Anvil chain with a six-decimal test token.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
+  --usdc-recovery ../nova-guide/guide.md ../nova-guide/node_modules/typescript
+```
+
+The test calls `payWithTestUsdc` once. It pauses only the local Manager just before the deposit and again before the private transfer. Both submissions are mined. The guide makes 60 real completion checks two seconds apart for each pending request. Allow at least four minutes for those two waits plus stack startup and settlement.
+
+After each timeout, the test checks the stage, original receipt and pending state before it resumes the Manager and calls `resume()`. Both continuations run in the same Node process. The example does not persist the continuation across restarts.
+
+| Checkpoint | Alice private USDC | Bob private USDC | App custody USDC | Completed requests |
+| --- | ---: | ---: | ---: | ---: |
+| Deposit timed out | 0 | 0 | 1.234567 | 0 |
+| Deposit recovered | 1.234567 | 0 | 1.234567 | 1 |
+| Transfer timed out | 1.234567 | 0 | 1.234567 | 1 |
+| Transfer recovered | 0.580246 | 0.654321 | 1.234567 | 2 |
+
+Alice starts with 10 public USDC. One approval and one token transfer into the processor leave 8.765433 public USDC and zero allowance. Bob's public USDC and ETH stay unchanged. The test checks the private events for both wallets and the single receipt for invoice `INV-2025-001`. It verifies each request ID against the on-chain submissions and completions.
+
+The test settles Alice's registration refund before measuring the payment. Each request reserves 100 wei. It checks both application fees, claims the unused ETH and reconciles the public balance against the gas paid for approval, deposit, transfer and claim. A final repeated `resume()` must return the original completion without a new transaction.
 
 ## Verify balance and transaction reports
 

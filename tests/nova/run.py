@@ -162,6 +162,14 @@ def release_files(directory):
     return files
 
 
+def mock_bytecode(directory):
+    # Use the generated Vela binding as data only. Do not execute Go code.
+    binding = (directory / "MockERC20.go").read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(binding).hexdigest() != MOCK_SHA256:
+        raise RuntimeError("SHA-256 mismatch for MockERC20.go. Use Vela v0.3.0.")
+    return re.search(rb'Bin: "(0x[0-9a-fA-F]+)"', binding)[1]
+
+
 def wallet_payload(directory, account, erc20=False, reports=False, recovery=None):
     files = release_files(directory)
     files["test-account"] = account.removeprefix("0x").encode()
@@ -178,11 +186,7 @@ def wallet_payload(directory, account, erc20=False, reports=False, recovery=None
     if erc20 or reports or recovery:
         files["erc20.py"] = (HERE / "erc20.py").read_bytes()
     if erc20:
-        # Use the generated Vela binding as data only. Do not execute Go code.
-        binding = (directory / "MockERC20.go").read_bytes().replace(b"\r\n", b"\n")
-        if hashlib.sha256(binding).hexdigest() != MOCK_SHA256:
-            raise RuntimeError("SHA-256 mismatch for MockERC20.go. Use Vela v0.3.0.")
-        files["mock.hex"] = re.search(rb'Bin: "(0x[0-9a-fA-F]+)"', binding)[1]
+        files["mock.hex"] = mock_bytecode(directory)
         files["multi_app.py"] = (HERE / "multi_app.py").read_bytes()
     return archive_files(files)
 
@@ -252,6 +256,10 @@ def main():
         help="exercise delayed and failed requests with the guide and a local TypeScript package",
     )
     mode.add_argument(
+        "--usdc-recovery", type=Path, nargs=2, metavar=("GUIDE", "TYPESCRIPT"),
+        help="resume a mock USDC payment after deposit and transfer timeouts with the TypeScript guide",
+    )
+    mode.add_argument(
         "--deposit-recovery", nargs=2, metavar=("WALLET", "SHA256"),
         help="test a submitted deposit timeout with a local Nova wallet and its expected SHA-256",
     )
@@ -260,6 +268,9 @@ def main():
         parser.error("--deposit-recovery needs a running authority service")
     if args.confirmations and args.stop_authority:
         parser.error("--confirmations needs a running authority service")
+    if args.usdc_recovery and args.stop_authority:
+        parser.error("--usdc-recovery needs a running authority service")
+    guide_args = args.confirmations or args.usdc_recovery
     two_apps = args.multi_app or args.allowlists
     use_token = args.erc20 or args.mixed or two_apps
     wallet_timeout = 600 if args.mixed else 300
@@ -283,7 +294,7 @@ def main():
             KIT / "docker-compose.yml",
             "-f",
             HERE / "compose.yaml",
-            *(["--profile", "confirmations"] if args.confirmations else []),
+            *(["--profile", "confirmations"] if guide_args else []),
             *command,
             step=f"compose {command[0]}",
             **kwargs,
@@ -298,11 +309,12 @@ def main():
     if args.vela_version:
         ENV["VELA_IMAGE_TAG"] = args.vela_version
     config = json.loads(compose("config", "--format", "json"))
-    if args.confirmations:
+    if guide_args:
         from confirmations import confirmation_files
 
         wasm = release_files(args.artifacts)["payment_app.wasm"]
-        node_payload = archive_files(confirmation_files(*args.confirmations, wasm))
+        mock = mock_bytecode(args.artifacts) if args.usdc_recovery else None
+        node_payload = archive_files(confirmation_files(*guide_args, wasm, mock=mock))
         payload = archive_files({"wallet.py": (HERE / "wallet.py").read_bytes()})
         wallet_timeout = 45
         entry = ["-c", "import sys, wallet; wallet.check_chain(*sys.argv[1:])"]
@@ -333,7 +345,7 @@ def main():
             "/deploy-data/deployed_addresses.env",
         )
         addresses = dict(re.findall(r"""^CHAIN_(\w+)_ADDRESS=['"]?(0x[a-fA-F0-9]{40})""", deployed, re.M))
-        print("Checking local Anvil" if args.confirmations else "Checking the Nova wallet", flush=True)
+        print("Checking local Anvil" if guide_args else "Checking the Nova wallet", flush=True)
         compose(
             "exec",
             "-T",
@@ -347,11 +359,15 @@ def main():
             addresses["TEEAUTHENTICATOR"],
             *(["--mixed"] if args.mixed else []),
             *(["--allowlists"] if args.allowlists else []),
-            stage=("Anvil check" if args.confirmations else "Nova wallet test", wallet_timeout),
+            stage=("Anvil check" if guide_args else "Nova wallet test", wallet_timeout),
             payload=payload,
         )
         if args.deposit_recovery:
             recover_deposit(compose)
+        if args.usdc_recovery:
+            from usdc_recovery import recover_usdc
+
+            recover_usdc(compose, node_payload, addresses["PROCESSOR"], addresses["TEEAUTHENTICATOR"])
         if args.confirmations:
             print("Checking registration and deployment confirmations", flush=True)
             node_timeout = 650
@@ -383,6 +399,9 @@ def main():
             print(f"Removed {project}", flush=True)
     if args.deposit_recovery:
         print("PASS: recovered one timed-out ETH deposit by request ID and reconciled fees")
+        return
+    if args.usdc_recovery:
+        print("PASS: resumed one mock USDC payment after deposit and transfer timeouts")
         return
     if args.confirmations:
         print("PASS: delayed confirmation, rejected registration and failed deployment")

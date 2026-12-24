@@ -53,14 +53,21 @@ def compile_guide(guide, typescript):
         return (directory / "payments.js").read_bytes()
 
 
-def confirmation_files(guide, typescript, wasm):
+def confirmation_files(guide, typescript, wasm, *, mock=None):
     modules = typescript.resolve().parent
+    payments = compile_guide(guide, typescript)
+    if mock is not None and not re.search(rb"^export class PaymentTimeout\b", payments, re.M):
+        raise ValueError("--usdc-recovery requires a TypeScript guide exporting PaymentTimeout")
+    script = "usdc_recovery.mjs" if mock is not None else "confirmations.mjs"
     files = {
-        "confirmations.mjs": Path(__file__).with_name("confirmations.mjs").read_bytes(),
+        script: Path(__file__).with_name(script).read_bytes(),
+        "nova_client.mjs": Path(__file__).with_name("nova_client.mjs").read_bytes(),
         "payment_app.wasm": wasm,
-        "payments.js": compile_guide(guide, typescript),
+        "payments.js": payments,
         "package.json": b'{"type":"module"}',
     }
+    if mock is not None:
+        files["mock.hex"] = mock
     # Ship just the browser bundles used by the guide, without mounting the host.
     for name, bundle in (("ethers", "ethers.min.js"), ("@horizen/vela-common-ts", "index.js")):
         prefix = f"node_modules/{name}/"
