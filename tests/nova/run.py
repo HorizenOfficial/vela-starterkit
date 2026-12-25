@@ -268,6 +268,10 @@ def main():
         help="resume a mock USDC payment by transaction hash after losing approval, deposit and transfer receipts",
     )
     mode.add_argument(
+        "--usdc-preparation-recovery", type=Path, nargs=2, metavar=("GUIDE", "TYPESCRIPT"),
+        help="resume a confirmed mock USDC deposit after losing the TEE key response before transfer",
+    )
+    mode.add_argument(
         "--deposit-recovery", nargs=2, metavar=("WALLET", "SHA256"),
         help="test a submitted deposit timeout with a local Nova wallet and its expected SHA-256",
     )
@@ -283,9 +287,14 @@ def main():
         disconnect = "rpc"
     elif args.usdc_hash_recovery:
         disconnect = "hash"
+    elif args.usdc_preparation_recovery:
+        disconnect = "preparation"
     if disconnect and args.stop_authority:
         parser.error(f"--usdc-{disconnect}-recovery needs a running authority service")
-    guide_args = args.confirmations or args.usdc_recovery or args.usdc_rpc_recovery or args.usdc_hash_recovery
+    guide_args = (
+        args.confirmations or args.usdc_recovery or args.usdc_rpc_recovery
+        or args.usdc_hash_recovery or args.usdc_preparation_recovery
+    )
     two_apps = args.multi_app or args.allowlists
     use_token = args.erc20 or args.mixed or two_apps
     wallet_timeout = 600 if args.mixed else 300
@@ -385,11 +394,10 @@ def main():
             recover_usdc(compose, node_payload, addresses["PROCESSOR"], addresses["TEEAUTHENTICATOR"])
         if args.confirmations or disconnect:
             if disconnect:
-                by_hash = disconnect == "hash"
-                action = "by transaction hash" if by_hash else "after RPC disconnects"
-                print(f"Checking USDC recovery {action}", flush=True)
+                scenario = "RPC" if disconnect == "rpc" else disconnect
+                print(f"Checking USDC {scenario} recovery", flush=True)
                 node_script = "usdc_recovery.mjs"
-                label = "Node USDC hash recovery test" if by_hash else "Node USDC RPC recovery test"
+                label = f"Node USDC {scenario} recovery test"
             else:
                 print("Checking registration and deployment confirmations", flush=True)
                 node_script = "confirmations.mjs"
@@ -427,6 +435,9 @@ def main():
         return
     if args.usdc_recovery:
         print("PASS: resumed one mock USDC payment after deposit and transfer timeouts")
+        return
+    if args.usdc_preparation_recovery:
+        print("PASS: resumed transfer preparation after one confirmed USDC deposit and a lost TEE key response")
         return
     if args.usdc_hash_recovery:
         print("PASS: resumed one mock USDC payment by approval, deposit and transfer transaction hashes")

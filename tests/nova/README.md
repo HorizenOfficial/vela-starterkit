@@ -83,13 +83,13 @@ The submit and recovery stages have separate limits of 60 and 180 seconds. A tim
 
 ## Check delayed and rejected requests
 
-Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/6346bff08767c01ecc7560b691e4772f65d27c27/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode, `--usdc-recovery` and `--usdc-rpc-recovery` require Node.
+Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/c0010704f691174ce147b82ff4d572b7a481aad7/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode and the USDC recovery modes require Node.
 
 With Node.js, npm and the Nova artifacts available, prepare the dependencies once. These commands use the guide from the linked revision.
 
 ```sh
 mkdir -p ../nova-guide
-git show 6346bff08767c01ecc7560b691e4772f65d27c27:docs/3_typescript-client.md > ../nova-guide/guide.md
+git show c0010704f691174ce147b82ff4d572b7a481aad7:docs/3_typescript-client.md > ../nova-guide/guide.md
 npm install --prefix ../nova-guide --ignore-scripts typescript@5.9.3 @types/node@22.7.5 @horizen/vela-common-ts@0.2.0 ethers@6.18.0
 docker pull node:20-slim
 python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
@@ -145,6 +145,21 @@ The Manager keeps running. A loopback HTTP server inside the Node container forw
 3. Claim unused fee funds and call `resume()` again. Verify both request IDs, one approval, one token pull, one invoice, unchanged balances and no additional transaction or fee.
 
 The test uses the same custody, gas and fee checks as the timeout case. It exercises an interrupted read after a mined submission. The continuation stays in memory throughout the test.
+
+## Resume transfer preparation after a confirmed USDC deposit
+
+Use the [TypeScript setup above](#check-delayed-and-rejected-requests) with a guide exporting `TransferPreparationInterrupted` and the [verified MockERC20 binding](#run-with-mock-usdc).
+
+```sh
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
+  --usdc-preparation-recovery ../nova-guide/guide.md ../nova-guide/node_modules/typescript
+```
+
+After the deposit completes, the SDK needs the TEE public key to encrypt the transfer. A loopback server forwards only the key lookup to Anvil and closes the socket before returning the first successful response. At this point the guide must still have the confirmed deposit receipt. Alice has 1.234567 private USDC, Bob has zero and no transfer has been submitted.
+
+Two concurrent calls to `resume()` must share one successful key read and one transfer. Both must report the same completion. The test checks the final 0.580246 and 0.654321 USDC balances, a single approval and token pull, one invoice, custody, fees and gas. A further call after claiming the refund must leave balances and transaction counts unchanged.
+
+This retry is safe because the failure happens before transfer submission. The continuation stays in the same process. If a send fails with an unknown outcome, reconcile it separately before trying another payment.
 
 ## Recover USDC receipts by transaction hash
 

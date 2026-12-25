@@ -1,14 +1,17 @@
-// Lose the first nonempty response for each RequestCompleted lookup.
+// Lose the first matching completion response or the first TEE key read.
 // Only the SDK's read path uses this loopback server. Transactions and
 // independent balance checks continue to use the original Anvil provider.
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { JsonRpcProvider, getAddress } from "ethers";
+import { JsonRpcProvider, getAddress, id as keccakId } from "ethers";
 import { VelaClient } from "@horizen/vela-common-ts";
-import { PaymentInterrupted } from "./payments.js";
+import * as payments from "./payments.js";
 import { rpc } from "./nova_client.mjs";
 
-export async function disconnectConfirmations(signer, auth, endpoint) {
+export async function disconnectReads(signer, auth, endpoint, preparation) {
+  const keyCall = keccakId("getPubSecp521r1()").slice(0, 10);
+  let keyResponse;
+  let reads = 0;
   const topic = endpoint.interface.getEvent("RequestCompleted").topicHash;
   const lost = new Map();
   const delivered = new Set();
@@ -18,6 +21,23 @@ export async function disconnectConfirmations(signer, auth, endpoint) {
       const body = [];
       for await (const part of req) body.push(part);
       const { id, method, params } = JSON.parse(Buffer.concat(body).toString());
+      if (preparation) {
+        assert.equal(method, "eth_call");
+        const [call] = params;
+        assert.equal(getAddress(call.to), getAddress(auth));
+        assert.equal(call.data, keyCall);
+        const result = await rpc.send(method, params);
+        assert.match(result, /^0x[0-9a-f]+$/i);
+        if (++reads === 1) {
+          keyResponse = result;
+          req.socket.destroy();
+          return;
+        }
+        assert.equal(result, keyResponse);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+        return;
+      }
       assert.equal(method, "eth_getLogs");
       const [filter] = params;
       assert.equal(getAddress(filter.address), getAddress(endpoint.target));
@@ -55,9 +75,16 @@ export async function disconnectConfirmations(signer, auth, endpoint) {
   const reader = new VelaClient(signer.connect(provider), false, auth, endpoint.target);
   return {
     reader,
+    checkPreparation(error) {
+      if (failure) throw failure;
+      assert.ok(error instanceof payments.TransferPreparationInterrupted);
+      assert.ok(error.cause);
+      assert.equal(reads, 1);
+      assert.ok(keyResponse);
+    },
     checkInterruption(error, receipt, count) {
       if (failure) throw failure;
-      assert.ok(error instanceof PaymentInterrupted);
+      assert.ok(error instanceof payments.PaymentInterrupted);
       assert.ok(error.cause);
       assert.equal(lost.size, count);
       assert.ok(lost.has(receipt.requestId));
@@ -66,6 +93,10 @@ export async function disconnectConfirmations(signer, auth, endpoint) {
     },
     checkDelivery(receipts) {
       if (failure) throw failure;
+      if (preparation) {
+        assert.equal(reads, 2, "expected one failed and one successful key read");
+        return;
+      }
       const ids = receipts.map(r => r.requestId);
       assert.deepEqual([...lost.keys()], ids);
       assert.deepEqual([...delivered], ids);

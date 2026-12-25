@@ -15,7 +15,9 @@ import run
 
 
 class UsdcRecoveryTests(unittest.TestCase):
-    modes = ("--usdc-recovery", "--usdc-rpc-recovery", "--usdc-hash-recovery")
+    modes = (
+        "--usdc-recovery", "--usdc-rpc-recovery", "--usdc-hash-recovery", "--usdc-preparation-recovery",
+    )
     binding = b'Bin: "0x12ab"\n'
     processor, auth = "0x" + "1" * 40, "0x" + "2" * 40
 
@@ -62,13 +64,13 @@ class UsdcRecoveryTests(unittest.TestCase):
             if "node-test" in command:
                 self.assertNotIn("--detach", command)
                 self.assertNotIn("payload", captured)
-                if mode in ("--usdc-rpc-recovery", "--usdc-hash-recovery"):
-                    scenario = "hash" if mode == "--usdc-hash-recovery" else "rpc"
+                if mode in self.modes:
+                    scenario = mode.split("-")[3]
                     self.assertEqual(command[-4:], ("test", self.processor, self.auth, scenario))
                     self.assertIn(
                         'timeout 650 node --experimental-global-webcrypto usdc_recovery.mjs "$@"', command[-5]
                     )
-                    label = "hash" if scenario == "hash" else "RPC"
+                    label = "RPC" if scenario == "rpc" else scenario
                     self.assertEqual(options["stage"], (f"Node USDC {label} recovery test", 650))
                 else:
                     self.assertEqual(mode, "--confirmations")
@@ -109,13 +111,23 @@ class UsdcRecoveryTests(unittest.TestCase):
         expected = {**base, "mock.hex": b"0x12ab", "usdc_recovery.mjs": b"usdc_recovery.mjs"}
         self.assertEqual(self.launch("--usdc-recovery", payments), expected)
 
-    def test_only_rpc_recovery_ships_the_disconnect_helper(self):
+    def test_rpc_recovery_ships_the_read_helper(self):
         payments = b"export class PaymentTimeout {}\nexport class PaymentInterrupted {}"
         normal = self.launch("--usdc-recovery", payments)
         self.assertNotIn("rpc_disconnect.mjs", normal)
         rpc = self.launch("--usdc-rpc-recovery", payments)
         self.assertEqual(rpc.pop("rpc_disconnect.mjs"), b"rpc_disconnect.mjs")
         self.assertEqual(rpc, normal)
+
+    def test_preparation_recovery_requires_a_resumable_key_read(self):
+        legacy = b"export class PaymentTimeout {}\nexport class TransferPreparationInterruptedError {}"
+        mode = "--usdc-preparation-recovery"
+        with self.assertRaisesRegex(ValueError, mode + ".*TransferPreparationInterrupted"):
+            self.launch(mode, legacy, expect_start=False)
+        payments = b"export class PaymentTimeout {}\nexport class TransferPreparationInterrupted {}"
+        files = self.launch(mode, payments)
+        self.assertEqual(files.pop("rpc_disconnect.mjs"), b"rpc_disconnect.mjs")
+        self.assertEqual(files, self.launch("--usdc-recovery", payments))
 
     def test_hash_recovery_ships_only_the_receipt_helper(self):
         payments = b"export class PaymentTimeout {}\nexport class ReceiptInterrupted {}\nclient.submitRequest()"

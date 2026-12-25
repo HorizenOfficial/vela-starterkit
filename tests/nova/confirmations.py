@@ -61,6 +61,8 @@ def confirmation_files(guide, typescript, wasm, *, mock=None, disconnect=None):
         raise ValueError(f"{mode} requires a TypeScript guide exporting PaymentTimeout")
     if disconnect == "rpc" and not re.search(rb"^export class PaymentInterrupted\b", payments, re.M):
         raise ValueError("--usdc-rpc-recovery requires a TypeScript guide exporting PaymentInterrupted")
+    if disconnect == "preparation" and not re.search(rb"^export class TransferPreparationInterrupted\b", payments, re.M):
+        raise ValueError("--usdc-preparation-recovery requires a guide exporting TransferPreparationInterrupted")
     if disconnect == "hash":
         if not re.search(rb"^export class ReceiptInterrupted\b", payments, re.M):
             raise ValueError("--usdc-hash-recovery requires a TypeScript guide exporting ReceiptInterrupted")

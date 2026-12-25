@@ -15,6 +15,7 @@ import { PaymentTimeout, payWithTestUsdc, waitForSuccess } from "./payments.js";
 const [processor, auth, mode] = process.argv.slice(2);
 const rpcRecovery = mode === "rpc";
 const hashRecovery = mode === "hash";
+const preparation = mode === "preparation";
 let disconnect;
 const supply = 10_000_000n;
 const deposit = 1_234_567n;
@@ -221,15 +222,15 @@ async function main() {
 
   const phases = ["deposit", "transfer"];
   const polls = [0, 0];
-  if (rpcRecovery) {
-    const { disconnectConfirmations } = await import("./rpc_disconnect.mjs");
-    disconnect = await disconnectConfirmations(alice, auth, endpoint);
+  if (rpcRecovery || preparation) {
+    const { disconnectReads } = await import("./rpc_disconnect.mjs");
+    disconnect = await disconnectReads(alice, auth, endpoint, preparation);
   }
   if (hashRecovery) {
     const { disconnectReceipts } = await import("./receipt_disconnect.mjs");
     disconnect = await disconnectReceipts(alice, auth, processor);
   }
-  const reader = disconnect?.reader ?? payer;
+  const reader = preparation ? payer : disconnect?.reader ?? payer;
   const wallet = disconnect?.wallet ?? payer;
   const observe = disconnect?.observe ?? mined;
   const client = {
@@ -244,7 +245,10 @@ async function main() {
       log("approval", { hash: tx.hash, gas: costs[0].fee });
       return tx;
     },
-    encryptForTee: data => payer.encryptForTee(data),
+    encryptForTee(data) {
+      stage = "prepare transfer";
+      return (preparation ? disconnect.reader : payer).encryptForTee(data);
+    },
     // Earlier guides wait for the ID inside the SDK. Newer ones retain the transaction.
     async submitRequestAndWaitForRequestId(...args) {
       await client.submitRequest(...args);
@@ -261,7 +265,7 @@ async function main() {
       assert.equal(args[4], index ? ETH_TOKEN : usdc);
       assert.equal(args[5], index ? 0n : deposit);
       assert.equal(args[6], budget);
-      if (!rpcRecovery && !hashRecovery) await checkpoint(phase + ".ready", phase + ".submit");
+      if (!disconnect) await checkpoint(phase + ".ready", phase + ".submit");
       const response = await wallet.submitRequest(...args);
       const tx = await observe(response);
       const events = await endpoint.queryFilter(endpoint.filters.RequestSubmitted(app), tx.blockNumber, tx.blockNumber);
@@ -296,7 +300,7 @@ async function main() {
   };
 
   let run = () => payWithTestUsdc(client, app, recipient, usdc, budget);
-  const stages = hashRecovery ? ["approval", ...phases] : phases;
+  const stages = preparation ? ["transfer"] : hashRecovery ? ["approval", ...phases] : phases;
   for (const [i, phase] of stages.entries()) {
     let interrupted;
     try {
@@ -332,7 +336,13 @@ async function main() {
     assert.equal(interrupted.receipt.transactionReceipt.blockNumber, requests[i].transactionReceipt.blockNumber);
     assert.equal(requests.length, i + 1);
     assert.equal(costs.length, i + 2);
-    if (rpcRecovery) {
+    if (preparation) {
+      stage = "TEE key response lost";
+      disconnect.checkPreparation(interrupted);
+      assert.ok(polls[0] > 0);
+      assert.equal(polls[1], 0);
+      await verify("deposit settled before transfer preparation retry", 1);
+    } else if (rpcRecovery) {
       const hash = disconnect.checkInterruption(interrupted, requests[i], i + 1);
       log(phase + " RPC response dropped", { id: requests[i].requestId, completion: hash });
       // Anvil has already settled the request. Check it before resuming the guide.
@@ -345,13 +355,15 @@ async function main() {
     }
     run = interrupted.resume;
   }
-  const confirmed = await run();
+  // Two callers retrying the failed key read must share a single transfer.
+  const [confirmed, concurrent] = await Promise.all(preparation ? [run(), run()] : [run()]);
+  if (preparation) assert.deepEqual({ ...concurrent }, { ...confirmed });
   assert.equal(confirmed.requestId, requests[1].requestId);
   assert.equal(confirmed.applicationId, app);
   assert.equal(confirmed.status, 0n);
   assert.equal(confirmed.applicationFees, fees[1]);
   const original = { ...confirmed };
-  const minimumPolls = hashRecovery ? 1 : rpcRecovery ? 2 : 61;
+  const minimumPolls = rpcRecovery ? 2 : disconnect ? 1 : 61;
   assert.ok(polls.every(n => n >= minimumPolls));
   disconnect?.checkDelivery(hashRecovery ? costs : requests);
   await verify("transfer recovered", 2);
@@ -364,7 +376,8 @@ async function main() {
   assert.equal(costs.length, 4);
   await verify("after refund and repeated resume", 2);
   disconnect?.checkDelivery(hashRecovery ? costs : requests);
-  log(hashRecovery ? "PASS USDC hash recovery" : rpcRecovery ? "PASS USDC RPC recovery" : "PASS USDC recovery",
+  const label = { hash: "hash ", rpc: "RPC ", preparation: "preparation " }[mode] ?? "";
+  log(`PASS USDC ${label}recovery`,
     { polls, fees, claimGas: claim.fee, transactions: costs.length });
 }
 
