@@ -238,7 +238,12 @@ async function main() {
       return tx;
     },
     encryptForTee: data => payer.encryptForTee(data),
+    // Earlier guides wait for the ID inside the SDK. Newer ones retain the transaction.
     async submitRequestAndWaitForRequestId(...args) {
+      await client.submitRequest(...args);
+      return requests.at(-1);
+    },
+    async submitRequest(...args) {
       const index = requests.length;
       assert.ok(index < 2, "unexpected resubmission");
       if (index === 1) await verify("deposit recovered", 1);
@@ -250,9 +255,12 @@ async function main() {
       assert.equal(args[5], index ? 0n : deposit);
       assert.equal(args[6], budget);
       if (!rpcRecovery) await checkpoint(phase + ".ready", phase + ".submit");
-      const receipt = await payer.submitRequestAndWaitForRequestId(...args);
-      const tx = receipt.transactionReceipt;
-      assert.equal(tx.status, 1);
+      const response = await payer.submitRequest(...args);
+      const tx = await mined(response);
+      const events = await endpoint.queryFilter(endpoint.filters.RequestSubmitted(app), tx.blockNumber, tx.blockNumber);
+      const matches = events.filter(event => event.transactionHash === response.hash);
+      assert.equal(matches.length, 1);
+      const receipt = { requestId: matches[0].args.id, transactionReceipt: tx };
       assert.equal((await rpc.getTransaction(tx.hash)).value, budget);
       assert.match(receipt.requestId, /^0x[0-9a-f]{64}$/i);
       assert.notEqual(receipt.requestId, requests[0]?.requestId);
@@ -260,7 +268,7 @@ async function main() {
       costs.push(tx);
       log(phase, { id: receipt.requestId, hash: tx.hash, gas: tx.fee });
       stage = phase + " polling";
-      return receipt;
+      return response;
     },
     async getRequestCompletedEvent(id, upper, lower) {
       const i = requests.findIndex(r => r.requestId === id);
@@ -290,7 +298,9 @@ async function main() {
     }
     assert.ok(interrupted, "payment completed without the expected interruption");
     assert.equal(interrupted.stage, phase);
-    assert.equal(interrupted.receipt, requests[i]);
+    assert.equal(interrupted.receipt.requestId, requests[i].requestId);
+    assert.equal(interrupted.receipt.transactionReceipt.hash, requests[i].transactionReceipt.hash);
+    assert.equal(interrupted.receipt.transactionReceipt.blockNumber, requests[i].transactionReceipt.blockNumber);
     assert.equal(requests.length, i + 1);
     assert.equal(costs.length, i + 2);
     if (rpcRecovery) {

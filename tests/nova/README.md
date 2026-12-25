@@ -83,13 +83,13 @@ The submit and recovery stages have separate limits of 60 and 180 seconds. A tim
 
 ## Check delayed and rejected requests
 
-Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/ac8d4bffbdcb3d42eac1268ea613eeb8c871d7ef/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode, `--usdc-recovery` and `--usdc-rpc-recovery` require Node.
+Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/6346bff08767c01ecc7560b691e4772f65d27c27/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode, `--usdc-recovery` and `--usdc-rpc-recovery` require Node.
 
 With Node.js, npm and the Nova artifacts available, prepare the dependencies once. These commands use the guide from the linked revision.
 
 ```sh
 mkdir -p ../nova-guide
-git show ac8d4bffbdcb3d42eac1268ea613eeb8c871d7ef:docs/3_typescript-client.md > ../nova-guide/guide.md
+git show 6346bff08767c01ecc7560b691e4772f65d27c27:docs/3_typescript-client.md > ../nova-guide/guide.md
 npm install --prefix ../nova-guide --ignore-scripts typescript@5.9.3 @types/node@22.7.5 @horizen/vela-common-ts@0.2.0 ethers@6.18.0
 docker pull node:20-slim
 python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
