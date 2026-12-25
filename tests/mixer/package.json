@@ -1,0 +1,8 @@
+{
+  "name": "starterkit-mixer-test",
+  "private": true,
+  "dependencies": {
+    "@openzeppelin/contracts": "5.6.1",
+    "solc": "0.8.30"
+  }
+}

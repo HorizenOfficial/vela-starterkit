@@ -1,4 +1,4 @@
-# Building a Trigger-Contract App on Vela (v0.3.0)
+# Building a Trigger-Contract App on Vela (v0.4.0)
 
 This document walks through the implementation of a WASM application that drives an **external trigger contract** — the `TRUSTPROCESS` / `trusted_request` flow. The example is an **anonymous execution pool** ("mixer"): users deposit funds into a shared on-chain pool, then ask the app to perform an arbitrary on-chain call on their behalf. The call is executed by a trigger contract from the *pool's* address (not the user's), and whatever is left unspent is credited back to the user's private balance inside the TEE.
 It shows code snippets in the GO language.
@@ -78,9 +78,9 @@ A standalone trigger app needs only the shared WASM library. (The in-tree `app/t
 ```
 module github.com/yourorg/vela-mixer
 
-go 1.24
+go 1.24.0
 
-require github.com/HorizenOfficial/vela-common-go v0.3.0
+require github.com/HorizenOfficial/vela-common-go v0.4.0
 ```
 
 | Package | Provides |
@@ -93,6 +93,8 @@ require github.com/HorizenOfficial/vela-common-go v0.3.0
 ```makefile
 APP := mixer_app
 
+.PHONY: build production_build
+
 build:
 	tinygo build -o build/$(APP).wasm -target=wasip1 .
 
@@ -100,7 +102,7 @@ production_build:
 	tinygo build -o production_build/$(APP).wasm -opt=s -no-debug -target=wasip1 .
 ```
 
-The target is always `wasi`. The trigger app compiles exactly like any other Vela WASM app — exporting `trusted_request` requires nothing special in the build.
+After adding the Go files from Steps 2–5, run `go mod tidy` in the module directory. Use `make build` for a development build or `make production_build` for an optimized build. Both use TinyGo’s `wasip1` target.
 
 ---
 
@@ -228,7 +230,8 @@ func trusted_request(appId int64, payloadPtr *byte, payloadLen int32,
 
 //export get_memory_stats
 func get_memory_stats() *byte {
-    result := utils.GetAllocatedMemoryStats()
+    mapSize, totalBytes := utils.GetAllocatedMemoryStats()
+    result := types.MemoryStats{MapSize: mapSize, CumulativeMemorySize: totalBytes}
     return types.SerializeAndWriteResult(result)
 }
 
@@ -268,26 +271,28 @@ const (
 
 ### Deploy — Store the Trigger Address
 
-`deploy` records the trigger contract address into state. The app will stamp it into withdrawals so the platform knows where to send locked funds.
+`deploy` requires a nonzero `triggerContract` address before the app can accept deposits. The app stores it as the destination for withdrawals to the trigger.
 
 ```go
 func Deploy(appId int64, paramsJSON string) types.DeployResult {
-    var trigger string
+    var params DeployParams
     if paramsJSON != "" {
-        var params DeployParams
         if err := json.Unmarshal([]byte(paramsJSON), &params); err != nil {
             return types.DeployResult{Error: fmt.Sprintf("failed to parse deploy params: %v", err)}
         }
-        if params.TriggerContract != "" {
-            addr, err := types.HexToAddress(params.TriggerContract)
-            if err != nil {
-                return types.DeployResult{Error: fmt.Sprintf("invalid trigger address %q: %v", params.TriggerContract, err)}
-            }
-            trigger = addr.Hex()
-        }
+    }
+    if params.TriggerContract == "" {
+        return types.DeployResult{Error: "deploy: triggerContract is required"}
+    }
+    addr, err := types.HexToAddress(params.TriggerContract)
+    if err != nil {
+        return types.DeployResult{Error: fmt.Sprintf("invalid trigger address %q: %v", params.TriggerContract, err)}
+    }
+    if addr == (types.Address{}) {
+        return types.DeployResult{Error: "deploy: triggerContract cannot be the zero address"}
     }
 
-    stateJSON, _ := json.Marshal(newInitialState(appId, trigger))
+    stateJSON, _ := json.Marshal(newInitialState(appId, addr.Hex()))
     return types.DeployResult{State: stateJSON, Fuel: types.NewUint256(5)}
 }
 
@@ -691,7 +696,7 @@ Three distinct encodings cross the boundary — get these exactly right or the r
   "execute": {
     "target": "0x1234567890abcdef1234567890abcdef12345678",
     "value": "0x6f05b59d3b20000",
-    "data": "0xa9059cbb..."
+    "data": "0x"
   }
 }
 ```
@@ -761,7 +766,7 @@ A trigger app requires the trigger address to be registered in **two** places (s
        triggerAddr)
 ```
 
-Both must point at the same contract. If only the on-chain side is set, the app never emits withdrawals to the trigger; if only the WASM side is set, the endpoint never calls the trigger.
+Use the same address in both places. The guest rejects a missing, malformed or zero address but cannot check the on-chain mapping. Without on-chain registration the endpoint never calls the trigger.
 
 ---
 

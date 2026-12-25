@@ -15,6 +15,8 @@ The [docs/](docs/) folder contains the following guides (recommended reading ord
 
 ## Local Test Environment
 
+Run the [Mixer integration test](tests/mixer/README.md) to deploy with Nova's `--trigger` flag and check payments, refunds and recovery after a contract revert on Vela's in-memory chain.
+
 The [dockerfiles/](dockerfiles/) folder contains a Docker Compose setup that spins up a complete local environment:
 
 - **Anvil** dev chain (Foundry)
