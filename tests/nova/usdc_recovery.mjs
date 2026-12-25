@@ -14,6 +14,7 @@ import { PaymentTimeout, payWithTestUsdc, waitForSuccess } from "./payments.js";
 
 const [processor, auth, mode] = process.argv.slice(2);
 const rpcRecovery = mode === "rpc";
+const hashRecovery = mode === "hash";
 let disconnect;
 const supply = 10_000_000n;
 const deposit = 1_234_567n;
@@ -224,15 +225,21 @@ async function main() {
     const { disconnectConfirmations } = await import("./rpc_disconnect.mjs");
     disconnect = await disconnectConfirmations(alice, auth, endpoint);
   }
+  if (hashRecovery) {
+    const { disconnectReceipts } = await import("./receipt_disconnect.mjs");
+    disconnect = await disconnectReceipts(alice, auth, processor);
+  }
   const reader = disconnect?.reader ?? payer;
+  const wallet = disconnect?.wallet ?? payer;
+  const observe = disconnect?.observe ?? mined;
   const client = {
     async approveToken(address, amount) {
       stage = "approve";
       assert.equal(costs.length, 0);
       assert.equal(address, usdc);
       assert.equal(amount, deposit);
-      const tx = await payer.approveToken(address, amount);
-      costs.push(await mined(tx));
+      const tx = await wallet.approveToken(address, amount);
+      costs.push(await observe(tx));
       assert.equal(await token.allowance(sender, processor), deposit);
       log("approval", { hash: tx.hash, gas: costs[0].fee });
       return tx;
@@ -254,9 +261,9 @@ async function main() {
       assert.equal(args[4], index ? ETH_TOKEN : usdc);
       assert.equal(args[5], index ? 0n : deposit);
       assert.equal(args[6], budget);
-      if (!rpcRecovery) await checkpoint(phase + ".ready", phase + ".submit");
-      const response = await payer.submitRequest(...args);
-      const tx = await mined(response);
+      if (!rpcRecovery && !hashRecovery) await checkpoint(phase + ".ready", phase + ".submit");
+      const response = await wallet.submitRequest(...args);
+      const tx = await observe(response);
       const events = await endpoint.queryFilter(endpoint.filters.RequestSubmitted(app), tx.blockNumber, tx.blockNumber);
       const matches = events.filter(event => event.transactionHash === response.hash);
       assert.equal(matches.length, 1);
@@ -289,7 +296,8 @@ async function main() {
   };
 
   let run = () => payWithTestUsdc(client, app, recipient, usdc, budget);
-  for (const [i, phase] of phases.entries()) {
+  const stages = hashRecovery ? ["approval", ...phases] : phases;
+  for (const [i, phase] of stages.entries()) {
     let interrupted;
     try {
       await run();
@@ -298,6 +306,27 @@ async function main() {
     }
     assert.ok(interrupted, "payment completed without the expected interruption");
     assert.equal(interrupted.stage, phase);
+    if (hashRecovery) {
+      stage = phase + " receipt lost";
+      assert.equal(costs.length, i + 1);
+      assert.equal(requests.length, i);
+      disconnect.checkLoss(interrupted, costs);
+      if (i === 0) {
+        assert.equal(await token.allowance(sender, processor), deposit);
+        assert.equal(await token.balanceOf(sender), supply);
+        assert.equal(await endpoint.appCustody(app, usdc), 0n);
+        assert.equal(await rpc.getTransactionCount(sender, "pending"), baseline.nonce + 1);
+        assert.equal(baseline.balance - await rpc.getBalance(sender), costs[0].fee);
+      } else {
+        assert.equal(polls[i - 1], 0, "guide polled before recovering the receipt");
+        // Let the chain settle independently while the guide is still interrupted.
+        await waitForSuccess(payer, requests[i - 1]);
+        await verify(phase + " settled before receipt recovery", i);
+      }
+      log(phase + " receipt dropped", { hash: interrupted.hash, block: costs[i].blockNumber });
+      run = interrupted.resume;
+      continue;
+    }
     assert.equal(interrupted.receipt.requestId, requests[i].requestId);
     assert.equal(interrupted.receipt.transactionReceipt.hash, requests[i].transactionReceipt.hash);
     assert.equal(interrupted.receipt.transactionReceipt.blockNumber, requests[i].transactionReceipt.blockNumber);
@@ -322,8 +351,9 @@ async function main() {
   assert.equal(confirmed.status, 0n);
   assert.equal(confirmed.applicationFees, fees[1]);
   const original = { ...confirmed };
-  assert.ok(polls.every(n => n > (rpcRecovery ? 1 : 60)));
-  disconnect?.checkDelivery(requests);
+  const minimumPolls = hashRecovery ? 1 : rpcRecovery ? 2 : 61;
+  assert.ok(polls.every(n => n >= minimumPolls));
+  disconnect?.checkDelivery(hashRecovery ? costs : requests);
   await verify("transfer recovered", 2);
   stage = "claim fee refunds";
   claim = await mined(await payer.claim(ETH_TOKEN, sender));
@@ -333,8 +363,8 @@ async function main() {
   assert.deepEqual({ ...repeated }, original);
   assert.equal(costs.length, 4);
   await verify("after refund and repeated resume", 2);
-  disconnect?.checkDelivery(requests);
-  log(rpcRecovery ? "PASS USDC RPC recovery" : "PASS USDC recovery",
+  disconnect?.checkDelivery(hashRecovery ? costs : requests);
+  log(hashRecovery ? "PASS USDC hash recovery" : rpcRecovery ? "PASS USDC RPC recovery" : "PASS USDC recovery",
     { polls, fees, claimGas: claim.fee, transactions: costs.length });
 }
 
@@ -342,7 +372,7 @@ try {
   await main();
 } catch (error) {
   // Never emit wallet material, raw RPC responses or request payloads.
-  const location = error.stack?.match(/(?:usdc_recovery|nova_client|rpc_disconnect)\.mjs:\d+:\d+/)?.[0];
+  const location = error.stack?.match(/(?:usdc_recovery|nova_client|rpc_disconnect|receipt_disconnect)\.mjs:\d+:\d+/)?.[0];
   console.error("FAIL", stage, error.code ?? error.name, location);
   process.exitCode = 1;
 } finally {

@@ -146,6 +146,23 @@ The Manager keeps running. A loopback HTTP server inside the Node container forw
 
 The test uses the same custody, gas and fee checks as the timeout case. It exercises an interrupted read after a mined submission. The continuation stays in memory throughout the test.
 
+## Recover USDC receipts by transaction hash
+
+Use the [guide and TypeScript setup](#check-delayed-and-rejected-requests) and the [mock USDC binding](#run-with-mock-usdc). The guide must export `ReceiptInterrupted` and use `submitRequest` to keep the transaction response.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
+  --usdc-hash-recovery ../nova-guide/guide.md ../nova-guide/node_modules/typescript
+```
+
+The Manager stays online. A loopback server in the Node container drops the first successful `eth_getTransactionReceipt` response for each of three transactions in one payment. An independent Anvil connection records each mined block. At every interruption the guide must retain the original transaction hash and stage. The guide has no receipt or request ID yet.
+
+1. **Approval.** Check the allowance of 1.234567 USDC and verify that the tokens have not moved. Resume the same approval before depositing.
+2. **Deposit.** Let the app finish processing while the guide is interrupted. Check Alice's credit and the single token pull. Resume the original receipt by hash and match the request ID and submission block before transferring.
+3. **Transfer.** Verify the settled private balances of 0.580246 and 0.654321 USDC. Recover the transfer receipt, claim the unused fees and resume once more. The sender's nonce, gas cost, custody, invoice count and balances must stay unchanged on the last resume.
+
+The test checks recovery while the original transaction response is still in memory. It does not cover a page reload or a send that fails before returning a hash. Use [the completion lookup test](#resume-one-usdc-payment-after-two-rpc-disconnects) for a disconnect after the guide has received a request ID.
+
 ## Verify balance and transaction reports
 
 ```sh

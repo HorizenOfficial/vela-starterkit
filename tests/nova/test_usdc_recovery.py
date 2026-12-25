@@ -15,6 +15,7 @@ import run
 
 
 class UsdcRecoveryTests(unittest.TestCase):
+    modes = ("--usdc-recovery", "--usdc-rpc-recovery", "--usdc-hash-recovery")
     binding = b'Bin: "0x12ab"\n'
     processor, auth = "0x" + "1" * 40, "0x" + "2" * 40
 
@@ -24,18 +25,15 @@ class UsdcRecoveryTests(unittest.TestCase):
         self.root = Path(work.name)
         (self.root / "MockERC20.go").write_bytes(self.binding.replace(b"\n", b"\r\n"))
         for name in ("nova_client.mjs", "confirmations.mjs", "usdc_recovery.mjs", "rpc_disconnect.mjs",
-                     "ethers/dist/ethers.min.js", "@horizen/vela-common-ts/dist/index.js"):
+                     "receipt_disconnect.mjs", "ethers/dist/ethers.min.js", "@horizen/vela-common-ts/dist/index.js"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
 
     def test_incompatible_options_stop_before_docker(self):
-        for mode, other_mode in (
-            ("--usdc-recovery", "--usdc-rpc-recovery"),
-            ("--usdc-rpc-recovery", "--usdc-recovery"),
-        ):
-            for other in (["--stop-authority"], ["--erc20"], ["--confirmations", "guide", "ts"],
-                          [other_mode, "guide", "ts"]):
+        for mode in self.modes:
+            alternatives = [[flag, "guide", "ts"] for flag in self.modes if flag != mode]
+            for other in (["--stop-authority"], ["--erc20"], ["--confirmations", "guide", "ts"], *alternatives):
                 args = ["run.py", ".", mode, "guide", "typescript", *other]
                 with self.subTest(mode=mode, other=other), patch.object(sys, "argv", args), \
                         patch.object(run, "docker") as docker, redirect_stderr(io.StringIO()), \
@@ -64,12 +62,14 @@ class UsdcRecoveryTests(unittest.TestCase):
             if "node-test" in command:
                 self.assertNotIn("--detach", command)
                 self.assertNotIn("payload", captured)
-                if mode == "--usdc-rpc-recovery":
-                    self.assertEqual(command[-4:], ("test", self.processor, self.auth, "rpc"))
+                if mode in ("--usdc-rpc-recovery", "--usdc-hash-recovery"):
+                    scenario = "hash" if mode == "--usdc-hash-recovery" else "rpc"
+                    self.assertEqual(command[-4:], ("test", self.processor, self.auth, scenario))
                     self.assertIn(
                         'timeout 650 node --experimental-global-webcrypto usdc_recovery.mjs "$@"', command[-5]
                     )
-                    self.assertEqual(options["stage"], ("Node USDC RPC recovery test", 650))
+                    label = "hash" if scenario == "hash" else "RPC"
+                    self.assertEqual(options["stage"], (f"Node USDC {label} recovery test", 650))
                 else:
                     self.assertEqual(mode, "--confirmations")
                     self.assertEqual(command[-2:], (self.processor, self.auth))
@@ -105,6 +105,7 @@ class UsdcRecoveryTests(unittest.TestCase):
         self.assertNotIn("mock.hex", base)
         self.assertNotIn("usdc_recovery.mjs", base)
         self.assertNotIn("rpc_disconnect.mjs", base)
+        self.assertNotIn("receipt_disconnect.mjs", base)
         expected = {**base, "mock.hex": b"0x12ab", "usdc_recovery.mjs": b"usdc_recovery.mjs"}
         self.assertEqual(self.launch("--usdc-recovery", payments), expected)
 
@@ -116,6 +117,23 @@ class UsdcRecoveryTests(unittest.TestCase):
         self.assertEqual(rpc.pop("rpc_disconnect.mjs"), b"rpc_disconnect.mjs")
         self.assertEqual(rpc, normal)
 
+    def test_hash_recovery_ships_only_the_receipt_helper(self):
+        payments = b"export class PaymentTimeout {}\nexport class ReceiptInterrupted {}\nclient.submitRequest()"
+        normal = self.launch("--usdc-recovery", payments)
+        self.assertNotIn("receipt_disconnect.mjs", normal)
+        recovery = self.launch("--usdc-hash-recovery", payments)
+        self.assertEqual(recovery.pop("receipt_disconnect.mjs"), b"receipt_disconnect.mjs")
+        self.assertEqual(recovery, normal)
+
+    def test_hash_recovery_requires_receipt_continuation_and_transaction_response(self):
+        legacy = b"export class PaymentTimeout {}\nexport class PaymentInterrupted {}\n"
+        for missing, snippet in (
+            ("ReceiptInterrupted", b"export class ReceiptInterruptedError {}\nclient.submitRequest()"),
+            ("submitRequest", b"export class ReceiptInterrupted {}\nclient.submitRequestAndWaitForRequestId()"),
+        ):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "--usdc-hash-recovery.*" + missing):
+                self.launch("--usdc-hash-recovery", legacy + snippet, expect_start=False)
+
     def test_only_rpc_recovery_requires_payment_interrupted(self):
         legacy = b"export class PaymentTimeout {}\nexport class PaymentInterruptedError {}"
         self.assertEqual(self.launch("--usdc-recovery", legacy)["payments.js"], legacy)
@@ -125,13 +143,13 @@ class UsdcRecoveryTests(unittest.TestCase):
     def test_missing_export_blocks_only_recovery(self):
         legacy = b"export class PaymentTimeoutError {}"
         self.assertEqual(self.launch("--confirmations", legacy)["payments.js"], legacy)
-        for mode in ("--usdc-recovery", "--usdc-rpc-recovery"):
+        for mode in self.modes:
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "PaymentTimeout"):
                 self.launch(mode, legacy, expect_start=False)
 
     def test_refuse_modified_binding(self):
         (self.root / "MockERC20.go").write_bytes(self.binding + b"modified")
-        for mode in ("--usdc-recovery", "--usdc-rpc-recovery"):
+        for mode in self.modes:
             with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch for MockERC20.go"):
                 self.launch(mode, b"export class PaymentTimeout {}", expect_start=False)
 
