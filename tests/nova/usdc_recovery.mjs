@@ -84,7 +84,7 @@ async function main() {
     "event UserEvent(uint64 indexed app,bytes32 indexed id,bytes32 indexed subType,bytes data)",
     "event AppEvent(uint64 indexed app,bytes32 indexed id,bytes32 indexed subType,bytes data)",
   ], rpc);
-  const alice = Wallet.createRandom().connect(rpc);
+  const alice = mode === "restart" ? await rpc.getSigner(8) : Wallet.createRandom().connect(rpc);
   const bob = Wallet.createRandom().connect(rpc);
   for (const wallet of [alice, bob]) {
     await rpc.send("anvil_setBalance", [wallet.address, toQuantity(parseEther("5"))]);
@@ -218,6 +218,110 @@ async function main() {
     const spent = baseline.balance - await rpc.getBalance(sender);
     assert.equal(spent, gas + budget * BigInt(ids.length) - (claim ? refund : 0n));
     log(label, { ids, completed, alicePrivate, bobPrivate, custody: deposit, refund, gas, spent });
+  }
+
+  if (mode === "restart") {
+    // The observer stays online. No transaction, receipt or callback is passed to a client.
+    const { spawnSync } = await import("node:child_process");
+    const intent = { processor, auth, sender, recipient, usdc, app, deposit, payment, budget, invoice,
+      nonce: baseline.nonce };
+    const hashes = [];
+    const journal = "payment.json";
+    const pids = new Set();
+    await writeFile(journal, "[]", { mode: 0o600 });
+    const readHashes = async () => JSON.parse(await readFile(journal, "utf8"));
+
+    function launch(status, overrides = {}) {
+      const args = ["--experimental-global-webcrypto", "restart_payment.mjs"];
+      if (status === 2) args.push("control");
+      const result = spawnSync(process.execPath, args, {
+        input: JSON.stringify({ ...intent, ...overrides },
+          (_, value) => typeof value === "bigint" ? value.toString() : value),
+        encoding: "utf8", timeout: 180_000,
+      });
+      assert.ifError(result.error);
+      assert.ok(!pids.has(result.pid));
+      pids.add(result.pid);
+      if (result.status !== status) {
+        // Do not print arbitrary RPC errors, transaction data or wallet material.
+        const location = result.stderr.match(/restart_payment\.mjs:\d+:\d+/)?.[0];
+        console.error("Unexpected client exit", result.status, location);
+      }
+      assert.equal(result.status, status);
+      return result.stdout;
+    }
+
+    async function refuse(reason, overrides = {}, fixture = hashes) {
+      stage = "restart guard: " + reason;
+      await writeFile("control.json", JSON.stringify(fixture), { mode: 0o600 });
+      assert.equal(launch(2, overrides), reason);
+      assert.deepEqual(JSON.parse(await readFile("control.json", "utf8")), fixture);
+      assert.deepEqual(await readHashes(), hashes);
+      assert.equal(await rpc.getTransactionCount(sender, "pending"), baseline.nonce + costs.length);
+      console.log("Refused", reason);
+    }
+
+    for (const phase of ["approval", "deposit", "transfer"]) {
+      stage = phase + " client exit";
+      launch(75);
+      const saved = await readHashes();
+      assert.equal(saved.length, hashes.length + 1);
+      assert.deepEqual(saved.slice(0, -1), hashes);
+      const hash = saved.at(-1);
+      assert.match(hash, /^0x[0-9a-f]{64}$/i);
+      assert.ok(!hashes.includes(hash));
+      hashes.push(hash);
+      const tx = await rpc.waitForTransaction(hash, 1, 45_000);
+      assert.equal(tx.status, 1);
+      assert.equal(tx.from, sender);
+      assert.ok(tx.fee > 0n);
+      costs.push(tx);
+      log(phase + " client stopped", { hash, gas: tx.fee, saved: hashes.length });
+      if (phase === "approval") {
+        assert.equal(await token.allowance(sender, processor), deposit);
+        assert.equal(await token.balanceOf(sender), supply);
+        assert.equal(await endpoint.appCustody(app, usdc), 0n);
+        assert.equal(baseline.balance - await rpc.getBalance(sender), tx.fee);
+        await refuse("unexpected approval", { usdc: recipient });
+        await refuse("unexpected sender or nonce", { nonce: baseline.nonce + 1 });
+        await refuse("stale journal", {}, []);
+        await refuse("missing receipt", {}, ["0x" + "0".repeat(64)]);
+        continue;
+      }
+      const events = await endpoint.queryFilter(
+        endpoint.filters.RequestSubmitted(app, null, sender), tx.blockNumber, tx.blockNumber,
+      );
+      const matches = events.filter(e => e.transactionHash === hash);
+      assert.equal(matches.length, 1);
+      const request = { requestId: matches[0].args.id, transactionReceipt: tx };
+      requests.push(request);
+      await waitForSuccess(payer, request);
+      await verify(phase + " settled with client stopped", requests.length);
+      if (phase === "deposit") {
+        await refuse("unexpected request", { app: app + 1n });
+        await refuse("changed intent", { recipient: sender });
+        await refuse("changed intent", { payment: payment + 1n });
+        await refuse("changed intent", { invoice: invoice + "-other" });
+        await refuse("stale journal", {}, hashes.slice(0, 1));
+        await refuse("invalid journal", {}, [hashes[0], hashes[0]]);
+      }
+    }
+    await refuse("stale journal", {}, hashes.slice(0, 2));
+    const ids = requests.map(r => r.requestId);
+    assert.equal(new Set(ids).size, 2);
+    stage = "restart after transfer";
+    assert.deepEqual(JSON.parse(launch(0)), ids);
+    assert.deepEqual(await readHashes(), hashes);
+    await verify("transfer recovered", 2);
+    stage = "claim fee refunds";
+    claim = await mined(await payer.claim(ETH_TOKEN, sender));
+    costs.push(claim);
+    stage = "read-only restart after refund";
+    assert.deepEqual(JSON.parse(launch(0)), ids);
+    assert.deepEqual(await readHashes(), hashes);
+    await verify("after refund and repeated restart", 2);
+    log("PASS USDC restart recovery", { processes: pids.size, fees, claimGas: claim.fee, transactions: costs.length });
+    return;
   }
 
   const phases = ["deposit", "transfer"];

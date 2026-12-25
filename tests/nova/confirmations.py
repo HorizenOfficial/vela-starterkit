@@ -7,11 +7,13 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
+PAYMENT_FUNCTIONS = ("deposit", "privateTransfer", "payWithTestUsdc", "waitForSuccess")
+
+
 def payment_source(guide):
     blocks = re.findall(r"^```typescript\n(.*?)^```", guide, re.M | re.S)
-    functions = ("deposit", "privateTransfer", "payWithTestUsdc", "waitForSuccess")
     selected = []
-    for name in functions:
+    for name in PAYMENT_FUNCTIONS:
         matches = [block for block in blocks if f"export async function {name}(" in block]
         if len(matches) != 1:
             raise ValueError(f"Expected one {name} example in the TypeScript guide")
@@ -63,11 +65,17 @@ def confirmation_files(guide, typescript, wasm, *, mock=None, disconnect=None):
         raise ValueError("--usdc-rpc-recovery requires a TypeScript guide exporting PaymentInterrupted")
     if disconnect == "preparation" and not re.search(rb"^export class TransferPreparationInterrupted\b", payments, re.M):
         raise ValueError("--usdc-preparation-recovery requires a guide exporting TransferPreparationInterrupted")
-    if disconnect == "hash":
+    if disconnect in ("hash", "restart"):
+        mode = f"--usdc-{disconnect}-recovery"
         if not re.search(rb"^export class ReceiptInterrupted\b", payments, re.M):
-            raise ValueError("--usdc-hash-recovery requires a TypeScript guide exporting ReceiptInterrupted")
+            raise ValueError(f"{mode} requires a TypeScript guide exporting ReceiptInterrupted")
         if not re.search(rb"\.submitRequest\s*\(", payments):
-            raise ValueError("--usdc-hash-recovery requires a TypeScript guide using submitRequest")
+            raise ValueError(f"{mode} requires a TypeScript guide using submitRequest")
+    if disconnect == "restart":
+        exports = re.findall(rb"^export async function (\w+)\(", payments, re.M)
+        for name in PAYMENT_FUNCTIONS:
+            if name.encode() not in exports:
+                raise ValueError(f"--usdc-restart-recovery requires a TypeScript guide exporting {name}")
     script = "usdc_recovery.mjs" if mock is not None else "confirmations.mjs"
     files = {
         script: Path(__file__).with_name(script).read_bytes(),
@@ -79,7 +87,12 @@ def confirmation_files(guide, typescript, wasm, *, mock=None, disconnect=None):
     if mock is not None:
         files["mock.hex"] = mock
     if disconnect:
-        helper = "receipt_disconnect.mjs" if disconnect == "hash" else "rpc_disconnect.mjs"
+        helper = {
+            "rpc": "rpc_disconnect.mjs",
+            "preparation": "rpc_disconnect.mjs",
+            "hash": "receipt_disconnect.mjs",
+            "restart": "restart_payment.mjs",
+        }[disconnect]
         files[helper] = Path(__file__).with_name(helper).read_bytes()
     # Ship just the browser bundles used by the guide, without mounting the host.
     for name, bundle in (("ethers", "ethers.min.js"), ("@horizen/vela-common-ts", "index.js")):

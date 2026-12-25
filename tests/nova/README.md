@@ -178,6 +178,28 @@ The Manager stays online. A loopback server in the Node container drops the firs
 
 The test checks recovery while the original transaction response is still in memory. It does not cover a page reload or a send that fails before returning a hash. Use [the completion lookup test](#resume-one-usdc-payment-after-two-rpc-disconnects) for a disconnect after the guide has received a request ID.
 
+## Recover a USDC payment after restarting the client
+
+Use the [TypeScript guide and packages above](#check-delayed-and-rejected-requests) and the [verified MockERC20 binding](#run-with-mock-usdc). The client uses a disposable unlocked Anvil account. No private key is written to the journal or passed on the command line.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
+  --usdc-restart-recovery ../nova-guide/guide.md ../nova-guide/node_modules/typescript
+```
+
+The observer keeps Anvil and the Vela services running. The payment client exits immediately after recording each broadcast hash, before it waits for the receipt. Every launch runs in a new Node process with a new provider and signer. The observer supplies the same public payment intent, including the original sender nonce. The payment journal on the container's private temporary filesystem contains only transaction hashes. The client also saves a separate fingerprint of the initial parameters. It checks this fingerprint before continuing because a deposit receipt alone cannot identify the intended recipient.
+
+| Saved hashes | What the next process does |
+| --- | --- |
+| Approval | Verify the original spender and amount, recheck the allowance and deposit once. |
+| Approval and deposit | Recover the request ID from the processor's receipt, confirm the credit and send one private transfer. |
+| All three | Recover both request IDs, confirm the payment and verify the decrypted sender events. |
+| All three after the fee refund | Return the same IDs without another transaction. |
+
+The observer verifies the original transactions independently. Alice starts with 1.234567 private USDC after the deposit and sends 0.654321 to Bob. The final balances must be 0.580246 and 0.654321 USDC. The test checks the invoice, custody, allowance, nonce, fees, refund and gas. Negative cases use a separate journal to check for stale or duplicate hashes, a missing receipt, a mismatched token, nonce or app, and a changed recipient, amount or invoice. These cases must all stop without another transaction.
+
+Recovery across processes is implemented by this test harness using the guide's payment helpers. The in-memory `resume()` callback is never serialized. The test assumes a trusted local filesystem, one sender and one writer. An unknown transaction or a stale journal must stop recovery before another send. The scenario covers client restarts while the chain and journal remain available.
+
 ## Verify balance and transaction reports
 
 ```sh

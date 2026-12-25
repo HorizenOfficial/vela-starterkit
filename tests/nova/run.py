@@ -272,6 +272,10 @@ def main():
         help="resume a confirmed mock USDC deposit after losing the TEE key response before transfer",
     )
     mode.add_argument(
+        "--usdc-restart-recovery", type=Path, nargs=2, metavar=("GUIDE", "TYPESCRIPT"),
+        help="resume a mock USDC payment from transaction hashes after restarting the client",
+    )
+    mode.add_argument(
         "--deposit-recovery", nargs=2, metavar=("WALLET", "SHA256"),
         help="test a submitted deposit timeout with a local Nova wallet and its expected SHA-256",
     )
@@ -289,11 +293,13 @@ def main():
         disconnect = "hash"
     elif args.usdc_preparation_recovery:
         disconnect = "preparation"
+    elif args.usdc_restart_recovery:
+        disconnect = "restart"
     if disconnect and args.stop_authority:
         parser.error(f"--usdc-{disconnect}-recovery needs a running authority service")
     guide_args = (
         args.confirmations or args.usdc_recovery or args.usdc_rpc_recovery
-        or args.usdc_hash_recovery or args.usdc_preparation_recovery
+        or args.usdc_hash_recovery or args.usdc_preparation_recovery or args.usdc_restart_recovery
     )
     two_apps = args.multi_app or args.allowlists
     use_token = args.erc20 or args.mixed or two_apps
@@ -438,6 +444,9 @@ def main():
         return
     if args.usdc_preparation_recovery:
         print("PASS: resumed transfer preparation after one confirmed USDC deposit and a lost TEE key response")
+        return
+    if args.usdc_restart_recovery:
+        print("PASS: recovered one mock USDC payment from transaction hashes across client restarts")
         return
     if args.usdc_hash_recovery:
         print("PASS: resumed one mock USDC payment by approval, deposit and transfer transaction hashes")

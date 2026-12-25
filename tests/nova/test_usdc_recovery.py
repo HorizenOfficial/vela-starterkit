@@ -16,7 +16,8 @@ import run
 
 class UsdcRecoveryTests(unittest.TestCase):
     modes = (
-        "--usdc-recovery", "--usdc-rpc-recovery", "--usdc-hash-recovery", "--usdc-preparation-recovery",
+        "--usdc-recovery", "--usdc-rpc-recovery", "--usdc-hash-recovery",
+        "--usdc-preparation-recovery", "--usdc-restart-recovery",
     )
     binding = b'Bin: "0x12ab"\n'
     processor, auth = "0x" + "1" * 40, "0x" + "2" * 40
@@ -27,7 +28,8 @@ class UsdcRecoveryTests(unittest.TestCase):
         self.root = Path(work.name)
         (self.root / "MockERC20.go").write_bytes(self.binding.replace(b"\n", b"\r\n"))
         for name in ("nova_client.mjs", "confirmations.mjs", "usdc_recovery.mjs", "rpc_disconnect.mjs",
-                     "receipt_disconnect.mjs", "ethers/dist/ethers.min.js", "@horizen/vela-common-ts/dist/index.js"):
+                     "receipt_disconnect.mjs", "restart_payment.mjs",
+                     "ethers/dist/ethers.min.js", "@horizen/vela-common-ts/dist/index.js"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(name.encode())
@@ -108,6 +110,7 @@ class UsdcRecoveryTests(unittest.TestCase):
         self.assertNotIn("usdc_recovery.mjs", base)
         self.assertNotIn("rpc_disconnect.mjs", base)
         self.assertNotIn("receipt_disconnect.mjs", base)
+        self.assertNotIn("restart_payment.mjs", base)
         expected = {**base, "mock.hex": b"0x12ab", "usdc_recovery.mjs": b"usdc_recovery.mjs"}
         self.assertEqual(self.launch("--usdc-recovery", payments), expected)
 
@@ -145,6 +148,27 @@ class UsdcRecoveryTests(unittest.TestCase):
         ):
             with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "--usdc-hash-recovery.*" + missing):
                 self.launch("--usdc-hash-recovery", legacy + snippet, expect_start=False)
+
+    restart_guide = b"""export class PaymentTimeout {}
+export class ReceiptInterrupted {}
+export async function deposit() { await client.submitRequest(); }
+export async function privateTransfer() {}
+export async function payWithTestUsdc() {}
+export async function waitForSuccess() {}
+"""
+
+    def test_restart_recovery_ships_only_the_restart_helper(self):
+        files = self.launch("--usdc-restart-recovery", self.restart_guide)
+        self.assertEqual(files.pop("restart_payment.mjs"), b"restart_payment.mjs")
+        self.assertEqual(files, self.launch("--usdc-recovery", self.restart_guide))
+
+    def test_restart_recovery_rejects_incompatible_guides_before_startup(self):
+        mode = "--usdc-restart-recovery"
+        for name in ("ReceiptInterrupted", "submitRequest", "deposit", "privateTransfer",
+                     "payWithTestUsdc", "waitForSuccess"):
+            payments = self.restart_guide.replace(name.encode(), (name + "Legacy").encode())
+            with self.subTest(missing=name), self.assertRaisesRegex(ValueError, mode + ".*" + name):
+                self.launch(mode, payments, expect_start=False)
 
     def test_only_rpc_recovery_requires_payment_interrupted(self):
         legacy = b"export class PaymentTimeout {}\nexport class PaymentInterruptedError {}"
