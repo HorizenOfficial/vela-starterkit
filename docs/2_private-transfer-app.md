@@ -72,13 +72,21 @@ Common WASM types (`Address`, `Uint256`, `PlainEvent`, `Withdrawal`, result stru
 
 ### Makefile
 
-```makefile
-# Development build (with debug symbols)
-tinygo build -o build/payment_app.wasm -target=wasi .
+Save this as `Makefile` next to `main.go`. Use a tab at the start of each recipe line.
 
-# Production build (optimized, no debug symbols)
-tinygo build -o production_build/payment_app.wasm -opt=s -no-debug -target=wasi .
+```makefile
+.PHONY: build production_build
+
+build:
+	mkdir -p build
+	tinygo build -o build/payment_app.wasm -target=wasi .
+
+production_build:
+	mkdir -p production_build
+	tinygo build -o production_build/payment_app.wasm -opt=s -no-debug -target=wasi .
 ```
+
+Run `make build` for a development build with debug symbols or `make production_build` for an optimized build without them. Both targets rebuild the module even when their output directories already exist.
 
 The target is always `wasi`. TinyGo compiles your Go code to a WebAssembly module that the Executor loads and runs inside the enclave.
 
@@ -382,7 +390,7 @@ func ProcessRequest(senderPtr *types.Address, requestType int32, payloadJSON, st
 
 #### Transfer
 
-Moves funds between two accounts within the app, for a specific token. Both sender and recipient receive encrypted events. Transfers support an optional `InvoiceID` field (max 100 characters) for payment tracking and an optional `TokenAddress` (defaults to ETH `0x0`).
+Moves funds between two accounts within the app, for a specific token. Both sender and recipient receive encrypted events. Transfers support an optional `InvoiceID` field (up to 100 UTF-8 bytes) for payment tracking and an optional `TokenAddress` (defaults to ETH `0x0`).
 
 ```go
 case "transfer":
@@ -593,7 +601,11 @@ Here are the payload formats your app defines:
   }
 }
 ```
-The `tokenAddress` field is optional and defaults to ETH (`0x0`) if omitted; for an ERC-20 transfer, set it to the token contract address (must be in the app's `AllowedTokens`). The `invoice_id` field is optional (max 100 characters): it is included in both sender and recipient events for payment tracking, and also triggers emission of a plaintext `AppEvent` whose indexed `eventSubType` is a Keccak256 receipt over `(len(invoice_id) || invoice_id || sender || tokenAddress || amount || recipient)` — a public, verifiable proof that the transfer happened, without revealing balances.
+Omitting `tokenAddress` selects ETH (`0x0`). For an ERC-20 transfer, set it to the token contract address listed in the app's `AllowedTokens`.
+
+The optional `invoice_id` can contain up to 100 UTF-8 bytes. For example, 50 copies of `é` (U+00E9) use exactly 100 bytes. Adding one ASCII character exceeds the limit.
+
+A nonempty `invoice_id` appears in both sender and recipient events for payment tracking. It also triggers a plaintext `AppEvent` whose indexed `eventSubType` is a Keccak256 receipt over `(len(invoice_id) || invoice_id || sender || tokenAddress || amount || recipient)`. This receipt lets others verify the transfer without revealing balances.
 
 **Withdrawal:**
 ```json
@@ -703,21 +715,32 @@ Fuel values are application-defined. Set them proportional to the computational 
 Return errors via the `Error` field of the result struct. When an error is returned, the Executor marks the request as failed on-chain and refunds the user.
 
 ```go
-// Input validation
 if senderPtr == nil {
-    return ProcessResult{Error: "Sender address is missing"}
+    return types.ProcessResult{Error: "Sender address is missing"}
 }
+```
 
-// Business rule validation
-if currentState.Accounts[senderHex].Balance.Cmp(*amount) < 0 {
-    return ProcessResult{Error: "Insufficient balance for transfer"}
+In the transfer branch of `ProcessRequest`, check the balance of the selected token after validating the transfer amount and resolving `tokenHex`. A direct lookup leaves the account unchanged if the token is missing.
+
+```go
+account := currentState.Accounts[senderHex]
+if account == nil {
+    return types.ProcessResult{Error: "Sender account does not exist"}
 }
+senderBalance := account.Balances[tokenHex]
+if senderBalance == nil || senderBalance.Cmp(*instructions.Transfer.Amount) < 0 {
+    return types.ProcessResult{Error: "Insufficient balance for transfer"}
+}
+```
 
-// Overflow protection
-oldBalance := *account.Balance
-if account.Balance.AddOverflow(*account.Balance, *value) {
-    *account.Balance = oldBalance  // revert
-    return DepositResult{Error: fmt.Sprintf("Overflow while adding amount %s to balance: %s",
+In `DepositFunds`, get or create the token balance after initializing the account. If the addition overflows, restore that balance before returning the error.
+
+```go
+balance := getOrCreateTokenBalance(currentState.Accounts[senderHex], tokenHex)
+oldBalance := *balance
+if balance.AddOverflow(*balance, *value) {
+    *balance = oldBalance
+    return types.DepositResult{Error: fmt.Sprintf("Overflow while adding amount %s to balance: %s",
         value, oldBalance)}
 }
 ```
@@ -748,30 +771,54 @@ Since your code compiles with TinyGo (not standard Go), keep these limitations i
 
 ## Local Development Setup
 
-To test this app with the local dev environment:
+Use a fresh local Anvil environment and the native Linux wallet for this example.
 
-1. Download `payment_app.wasm` from https://github.com/HorizenOfficial/vela-nova/releases/tag/v0.3.0
-3. Start the environment: `cd dockerfiles && cp .env.dev .env && docker compose up`
-4. Download the `novaw-linux` wallet from the same release page
-5. Configure `wallet.conf` (from `wallet.conf.template`):
+1. From the Starter Kit root, start the services with the development configuration. If you already have a configured `.env`, check its settings before starting the services.
+
+    ```bash
+    cd dockerfiles
+    test -f .env || cp .env.dev .env
+    docker compose up -d
     ```
+
+2. Once deployment finishes and the Manager is running, read the contract addresses from the same `dockerfiles/` directory. Repeat this step after redeployment because the addresses can change.
+
+    ```bash
+    docker compose exec -T manager grep -E '^CHAIN_(PROCESSOR|TEEAUTHENTICATOR)_ADDRESS=' /deploy-data/deployed_addresses.env
+    ```
+
+3. Download `payment_app.wasm`, `novaw-linux` and `wallet.conf.template` from [Nova v0.3.0](https://github.com/HorizenOfficial/vela-nova/releases/tag/v0.3.0) into a new directory outside the repository. Run the remaining commands from that directory.
+
+    ```bash
+    umask 077
+    chmod +x novaw-linux
+    cp wallet.conf.template wallet.conf
+    ./novaw-linux generatekeys
+    ```
+
+4. Edit `wallet.conf`. Replace the two address placeholders with the corresponding values from step 2.
+
+    ```properties
     rpcUrl=http://localhost:8545
-    ProcessorAddress=0xa513E6E4b8f2a923D98304ec87F64353C4D5C853
-    TeeAuthenticatorAddress=0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9
+    ProcessorAddress=<CHAIN_PROCESSOR_ADDRESS>
+    TeeAuthenticatorAddress=<CHAIN_TEEAUTHENTICATOR_ADDRESS>
     AuthorityServiceURL=http://localhost:8081
     SubgraphURL=http://localhost:8000/subgraphs/name/hcce
     ```
-6. Set wallet keys:
-    - `keySecp256k1`: use an Anvil default private key (accounts are pre-funded with 1000 ETH)
-    - `keyP521`: generate with `./novaw-linux generatekeys`
-7. Deploy and interact:
+
+    - For `keySecp256k1`, use the local `DEPLOYER_PRIVATE_KEY` from `dockerfiles/.env`. With the default development settings, this is Anvil Account #0, which holds `DEPLOYER_ROLE`. Other funded accounts may lack that role.
+    - Set `keyP521` to the `P521` output from `generatekeys`. Enter both keys without the `0x` prefix. Leave `ApplicationID` blank for deployment. Use these keys only on the local test chain.
+
+5. Check the public balance for the deposit, gas and fees. Wait for each command to succeed before continuing. A successful deployment saves the new `ApplicationID` to `wallet.conf`.
+
     ```bash
-    ./novaw-linux deployapp --wasm /absolute/path/to/payment_app.wasm --max-value-fee "100 wei" (Use an account with `DEPLOYER_ROLE`)
-    ./novaw-linux registeruser
     ./novaw-linux getpublicbalance
-    ./novaw-linux deposit -a "1 ETH"
+    ./novaw-linux deployapp --wasm "$PWD/payment_app.wasm" --max-value-fee "100 wei"
+    ./novaw-linux registeruser
+    ./novaw-linux deposit --amount "1 ETH"
     ./novaw-linux getprivatebalance
     ```
+
     `deployapp` accepts two mutually exclusive options for the constructor params: `--allowed-tokens MOCK,0x...` (ERC-20 symbols/addresses, sent as `{"allowedTokens":[...]}`) or `--deploy-payload '<json>'` (any valid JSON, passed verbatim to `deploy`).
 
 ---
