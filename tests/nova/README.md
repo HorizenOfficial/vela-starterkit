@@ -202,6 +202,22 @@ The test also stops a separate client after it saves the intent but before it ob
 
 Recovery across processes is implemented by this test harness using the guide's payment helpers. The in-memory `resume()` callback is never serialized. The test assumes a trusted local filesystem, one sender and one writer. An unknown transaction or a stale journal must stop recovery before another send. The scenario covers client restarts while the chain and journal remain available.
 
+## Recover USDC before the client receives a transaction hash
+
+This variant uses the [same setup as the restart test](#recover-a-usdc-payment-after-restarting-the-client).
+It runs only on the disposable local Anvil chain with one unlocked sender, one writer and a trusted temporary directory.
+
+```sh
+python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
+  --usdc-broadcast-recovery ../nova-guide/guide.md ../nova-guide/node_modules/typescript
+```
+
+For each approval, deposit and transfer, a loopback HTTP server checkpoints the first possible block, the sender nonce and a fingerprint of the target, ETH value and exact call data. It forwards one `eth_sendTransaction` to Anvil and drops the socket after the node accepts it. The client exits without receiving a hash. The observer checks that the journal still contains only earlier transactions.
+
+A fresh process searches up to 64 mined blocks by sender and nonce. It checks the call fingerprint, receipt and expected operation before appending a hash to the journal. The test stops the client again between saving that hash and removing the checkpoint. On the next launch it verifies the already recorded hash against the mined transaction and clears the checkpoint without appending a duplicate. A separate launch continues the payment. An unresolved checkpoint blocks another send. A missing or inconsistent checkpoint, an unused nonce, an invalid block range, a changed invoice or a different call must also stop recovery.
+
+The observer checks one token approval, one pull, one deposit, one private transfer and one fee claim. It verifies both request IDs, the decrypted events, balances, custody, gas, fees and the refund across another restart. This test exercises lost RPC replies on a live local chain. It assumes no reorganization, competing writer or loss of the local files.
+
 ## Verify balance and transaction reports
 
 ```sh

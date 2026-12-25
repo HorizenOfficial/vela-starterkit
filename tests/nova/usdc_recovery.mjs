@@ -1,7 +1,7 @@
 // Exercise the unmodified guide through polling timeouts or lost RPC responses on local Anvil.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile, unlink, writeFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   Contract, ContractFactory, Wallet, getAddress, parseEther, solidityPackedKeccak256, toQuantity, toUtf8Bytes,
@@ -16,6 +16,8 @@ const [processor, auth, mode] = process.argv.slice(2);
 const rpcRecovery = mode === "rpc";
 const hashRecovery = mode === "hash";
 const preparation = mode === "preparation";
+const broadcast = mode === "broadcast";
+const restarting = mode === "restart" || broadcast;
 let disconnect;
 const supply = 10_000_000n;
 const deposit = 1_234_567n;
@@ -84,7 +86,7 @@ async function main() {
     "event UserEvent(uint64 indexed app,bytes32 indexed id,bytes32 indexed subType,bytes data)",
     "event AppEvent(uint64 indexed app,bytes32 indexed id,bytes32 indexed subType,bytes data)",
   ], rpc);
-  const alice = mode === "restart" ? await rpc.getSigner(8) : Wallet.createRandom().connect(rpc);
+  const alice = restarting ? await rpc.getSigner(8) : Wallet.createRandom().connect(rpc);
   const bob = Wallet.createRandom().connect(rpc);
   for (const wallet of [alice, bob]) {
     await rpc.send("anvil_setBalance", [wallet.address, toQuantity(parseEther("5"))]);
@@ -220,7 +222,7 @@ async function main() {
     log(label, { ids, completed, alicePrivate, bobPrivate, custody: deposit, refund, gas, spent });
   }
 
-  if (mode === "restart") {
+  if (restarting) {
     // The observer stays online. No transaction, receipt or callback is passed to a client.
     const { spawnSync } = await import("node:child_process");
     const intent = { processor, auth, sender, recipient, usdc, app, deposit, payment, budget, invoice,
@@ -231,9 +233,12 @@ async function main() {
     await writeFile(journal, "[]", { mode: 0o600 });
     const readHashes = async () => JSON.parse(await readFile(journal, "utf8"));
 
-    function launch(status, overrides = {}) {
+    function launch(status, overrides = {}, action = "control") {
       const args = ["--experimental-global-webcrypto", "restart_payment.mjs"];
-      if (status === 2) args.push("control");
+      if (status === 2) args.push(action);
+      if (status === 77) args.push("broadcast");
+      if (status === 78) args.push("locate");
+      if (status === 79) args.push("saved");
       if (status === 76) args.push("checkpoint");
       const result = spawnSync(process.execPath, args, {
         input: JSON.stringify({ ...intent, ...overrides },
@@ -245,7 +250,7 @@ async function main() {
       pids.add(result.pid);
       if (result.status !== status) {
         // Do not print arbitrary RPC errors, transaction data or wallet material.
-        const location = result.stderr.match(/restart_payment\.mjs:\d+:\d+/)?.[0];
+        const location = result.stderr.match(/(?:restart_payment|broadcast_recovery)\.mjs:\d+:\d+/)?.[0];
         console.error("Unexpected client exit", result.status, location);
       }
       assert.equal(result.status, status);
@@ -278,9 +283,73 @@ async function main() {
     assert.equal(await token.allowance(sender, processor), 0n);
     assert.equal(await rpc.getBalance(sender), baseline.balance);
 
+    if (broadcast) {
+      // A checkpoint alone is not proof of a broadcast. The nonce is still unused.
+      stage = "checkpoint without a mined transaction";
+      const checkpoint = JSON.stringify({
+        first: await rpc.getBlockNumber(), nonce: baseline.nonce, call: "0x" + "0".repeat(64),
+      });
+      await writeFile("control.pending", checkpoint, { mode: 0o600 });
+      assert.equal(launch(2, {}, "guard"), "unexpected account nonce");
+      assert.equal(await readFile("control.pending", "utf8"), checkpoint);
+      assert.equal(await rpc.getTransactionCount(sender, "pending"), baseline.nonce);
+      await unlink("control.pending");
+      console.log("Refused unexpected account nonce");
+    }
+
+    async function loseAndRecover(phase) {
+      stage = phase + " lost RPC reply";
+      assert.equal(launch(77), "");
+      assert.deepEqual(await readHashes(), hashes);
+      const raw = await readFile("pending.json", "utf8");
+      const marker = JSON.parse(raw);
+      assert.deepEqual(Object.keys(marker).sort(), ["call", "first", "nonce"]);
+      assert.equal(marker.nonce, baseline.nonce + hashes.length);
+      assert.equal(await rpc.getTransactionCount(sender, "latest"), marker.nonce + 1);
+      log(phase + " reply lost", { saved: hashes.length, nonce: marker.nonce, first: marker.first });
+
+      async function guard(reason, modified, overrides = {}, action = "guard") {
+        stage = phase + " checkpoint: " + reason;
+        const copy = JSON.stringify(modified);
+        await writeFile("control.json", JSON.stringify(hashes));
+        if (modified) await writeFile("control.pending", copy, { mode: 0o600 });
+        assert.equal(launch(2, overrides, action), reason);
+        assert.deepEqual(JSON.parse(await readFile("control.json", "utf8")), hashes);
+        if (modified) {
+          assert.equal(await readFile("control.pending", "utf8"), copy);
+          await unlink("control.pending");
+        }
+        assert.equal(await readFile("pending.json", "utf8"), raw);
+        assert.deepEqual(await readHashes(), hashes);
+        assert.equal(await rpc.getTransactionCount(sender, "pending"), marker.nonce + 1);
+        console.log("Refused", reason);
+      }
+      await guard("unresolved broadcast", marker, {}, "control");
+      await guard("changed intent", marker, { invoice: invoice + "-other" });
+      await guard("unexpected call", { ...marker, call: "0x" + "0".repeat(64) });
+      if (!hashes.length) {
+        await guard("missing checkpoint");
+        await guard("invalid checkpoint", { ...marker, nonce: marker.nonce + 1 });
+        await guard("unknown block range", { ...marker, first: Number.MAX_SAFE_INTEGER });
+      }
+
+      stage = phase + " lookup by sender and nonce";
+      assert.equal(launch(79), "");
+      const recorded = await readHashes();
+      assert.equal(recorded.length, hashes.length + 1);
+      assert.equal(await readFile("pending.json", "utf8"), raw);
+      stage = phase + " restart before checkpoint cleanup";
+      assert.equal(launch(78), "");
+      assert.deepEqual(await readHashes(), recorded);
+      assert.ok(!existsSync("pending.json"));
+      assert.equal(await rpc.getTransactionCount(sender, "latest"), marker.nonce + 1);
+      assert.equal(await readFile("intent.hash", "utf8"), savedIntent);
+    }
+
     for (const phase of ["approval", "deposit", "transfer"]) {
       stage = phase + " client exit";
-      launch(75);
+      if (broadcast) await loseAndRecover(phase);
+      else launch(75);
       const saved = await readHashes();
       assert.equal(saved.length, hashes.length + 1);
       assert.deepEqual(saved.slice(0, -1), hashes);
@@ -337,7 +406,8 @@ async function main() {
     assert.deepEqual(JSON.parse(launch(0)), ids);
     assert.deepEqual(await readHashes(), hashes);
     await verify("after refund and repeated restart", 2);
-    log("PASS USDC restart recovery", { processes: pids.size, fees, claimGas: claim.fee, transactions: costs.length });
+    log("PASS USDC " + mode + " recovery",
+      { processes: pids.size, fees, claimGas: claim.fee, transactions: costs.length });
     return;
   }
 

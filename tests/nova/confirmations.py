@@ -65,17 +65,17 @@ def confirmation_files(guide, typescript, wasm, *, mock=None, disconnect=None):
         raise ValueError("--usdc-rpc-recovery requires a TypeScript guide exporting PaymentInterrupted")
     if disconnect == "preparation" and not re.search(rb"^export class TransferPreparationInterrupted\b", payments, re.M):
         raise ValueError("--usdc-preparation-recovery requires a guide exporting TransferPreparationInterrupted")
-    if disconnect in ("hash", "restart"):
+    if disconnect in ("hash", "restart", "broadcast"):
         mode = f"--usdc-{disconnect}-recovery"
         if not re.search(rb"^export class ReceiptInterrupted\b", payments, re.M):
             raise ValueError(f"{mode} requires a TypeScript guide exporting ReceiptInterrupted")
         if not re.search(rb"\.submitRequest\s*\(", payments):
             raise ValueError(f"{mode} requires a TypeScript guide using submitRequest")
-    if disconnect == "restart":
+    if disconnect in ("restart", "broadcast"):
         exports = re.findall(rb"^export async function (\w+)\(", payments, re.M)
         for name in PAYMENT_FUNCTIONS:
             if name.encode() not in exports:
-                raise ValueError(f"--usdc-restart-recovery requires a TypeScript guide exporting {name}")
+                raise ValueError(f"{mode} requires a TypeScript guide exporting {name}")
     script = "usdc_recovery.mjs" if mock is not None else "confirmations.mjs"
     files = {
         script: Path(__file__).with_name(script).read_bytes(),
@@ -92,8 +92,11 @@ def confirmation_files(guide, typescript, wasm, *, mock=None, disconnect=None):
             "preparation": "rpc_disconnect.mjs",
             "hash": "receipt_disconnect.mjs",
             "restart": "restart_payment.mjs",
+            "broadcast": "restart_payment.mjs",
         }[disconnect]
         files[helper] = Path(__file__).with_name(helper).read_bytes()
+        if disconnect == "broadcast":
+            files["broadcast_recovery.mjs"] = Path(__file__).with_name("broadcast_recovery.mjs").read_bytes()
     # Ship just the browser bundles used by the guide, without mounting the host.
     for name, bundle in (("ethers", "ethers.min.js"), ("@horizen/vela-common-ts", "index.js")):
         prefix = f"node_modules/{name}/"

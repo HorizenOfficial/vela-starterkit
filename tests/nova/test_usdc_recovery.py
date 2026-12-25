@@ -17,7 +17,7 @@ import run
 class UsdcRecoveryTests(unittest.TestCase):
     modes = (
         "--usdc-recovery", "--usdc-rpc-recovery", "--usdc-hash-recovery",
-        "--usdc-preparation-recovery", "--usdc-restart-recovery",
+        "--usdc-preparation-recovery", "--usdc-restart-recovery", "--usdc-broadcast-recovery",
     )
     binding = b'Bin: "0x12ab"\n'
     processor, auth = "0x" + "1" * 40, "0x" + "2" * 40
@@ -28,7 +28,7 @@ class UsdcRecoveryTests(unittest.TestCase):
         self.root = Path(work.name)
         (self.root / "MockERC20.go").write_bytes(self.binding.replace(b"\n", b"\r\n"))
         for name in ("nova_client.mjs", "confirmations.mjs", "usdc_recovery.mjs", "rpc_disconnect.mjs",
-                     "receipt_disconnect.mjs", "restart_payment.mjs",
+                     "receipt_disconnect.mjs", "restart_payment.mjs", "broadcast_recovery.mjs",
                      "ethers/dist/ethers.min.js", "@horizen/vela-common-ts/dist/index.js"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,13 +162,23 @@ export async function waitForSuccess() {}
         self.assertEqual(files.pop("restart_payment.mjs"), b"restart_payment.mjs")
         self.assertEqual(files, self.launch("--usdc-recovery", self.restart_guide))
 
-    def test_restart_recovery_rejects_incompatible_guides_before_startup(self):
-        mode = "--usdc-restart-recovery"
+    def check_restart_exports(self, mode):
         for name in ("ReceiptInterrupted", "submitRequest", "deposit", "privateTransfer",
                      "payWithTestUsdc", "waitForSuccess"):
             payments = self.restart_guide.replace(name.encode(), (name + "Legacy").encode())
             with self.subTest(missing=name), self.assertRaisesRegex(ValueError, mode + ".*" + name):
                 self.launch(mode, payments, expect_start=False)
+
+    def test_broadcast_recovery_adds_only_the_lost_reply_helper(self):
+        files = self.launch("--usdc-broadcast-recovery", self.restart_guide)
+        self.assertEqual(files.pop("broadcast_recovery.mjs"), b"broadcast_recovery.mjs")
+        self.assertEqual(files, self.launch("--usdc-restart-recovery", self.restart_guide))
+
+    def test_restart_recovery_rejects_incompatible_guides_before_startup(self):
+        self.check_restart_exports("--usdc-restart-recovery")
+
+    def test_broadcast_recovery_rejects_incompatible_guides_before_startup(self):
+        self.check_restart_exports("--usdc-broadcast-recovery")
 
     def test_only_rpc_recovery_requires_payment_interrupted(self):
         legacy = b"export class PaymentTimeout {}\nexport class PaymentInterruptedError {}"
