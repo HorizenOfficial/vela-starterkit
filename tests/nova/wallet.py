@@ -72,7 +72,7 @@ def events(app):
     query = """query($app: BigInt!){
       requestSubmitteds(where:{applicationId:$app}){requestId}
       requestCompleteds(where:{applicationId:$app}){requestId status errorCode applicationFees}
-      userEvents(where:{applicationId:$app}){requestId}
+      userEvents(where:{applicationId:$app}){id requestId}
       appEvents(where:{applicationId:$app}){requestId eventSubType}
     }"""
     reply = post(GRAPH, {"query": query, "variables": {"app": app}})
@@ -85,8 +85,22 @@ def submitted(data):
     return {row["requestId"] for row in data["requestSubmitteds"]}
 
 
+def user_event_requests(data):
+    # Transfers share a request ID, but each log has a distinct subgraph entity ID.
+    requests = {}
+    for row in data["userEvents"]:
+        event_id = row.get("id")
+        if not isinstance(event_id, str) or not event_id or event_id in requests:
+            raise SystemExit("Missing or duplicate user event ID")
+        requests[event_id] = row["requestId"]
+    return requests
+
+
 def verify_event_counts(before, data, request_id, *, user_count, complete=True):
-    """Match the exact change in event counts, including repeated rows with the same ID."""
+    """Keep previous logs intact and match the exact count change per request."""
+    if not user_event_requests(before).items() <= user_event_requests(data).items():
+        raise SystemExit("Existing user events changed or disappeared")
+
     for field in ("requestSubmitteds", "requestCompleteds", "userEvents"):
         expected = Counter(row["requestId"] for row in before[field])
         if request_id is not None and request_id in expected:

@@ -13,7 +13,7 @@ def snapshot(request, submissions=1, completions=1, users=1):
     return {
         "requestSubmitteds": [row] * submissions,
         "requestCompleteds": [dict(row, status=0, errorCode=0, applicationFees="35")] * completions,
-        "userEvents": [row] * users,
+        "userEvents": [dict(row, id=f"{request}-{i}") for i in range(users)],
     }
 
 
@@ -53,9 +53,25 @@ class PaymentEventTests(unittest.TestCase):
             self.verify("privatetransfer", snapshot(self.request))
         self.assertEqual(self.verify("privatetransfer", snapshot(self.request, users=2)), 35)
 
+    def test_reject_a_repeated_transfer_log_even_when_the_count_matches(self):
+        update = snapshot(self.request, users=2)
+        update["userEvents"][1] = update["userEvents"][0].copy()
+        with self.assertRaisesRegex(SystemExit, "user event ID"):
+            self.verify("privatetransfer", update)
+
+    def test_reject_missing_event_id_and_reuse_from_a_previous_payment(self):
+        for event_id in (None, "", "0x" + "cd" * 32 + "-0"):
+            update = snapshot(self.request)
+            if event_id is None:
+                del update["userEvents"][0]["id"]
+            else:
+                update["userEvents"][0]["id"] = event_id
+            with self.subTest(event_id=event_id), self.assertRaisesRegex(SystemExit, "user event ID"):
+                self.verify("deposit", update)
+
     def test_reject_a_credit_for_an_unrelated_id(self):
         update = snapshot(self.request)
-        update["userEvents"].append({"requestId": "0x" + "ee" * 32})
+        update["userEvents"].append({"requestId": "0x" + "ee" * 32, "id": "unrelated"})
         with self.assertRaises(SystemExit):
             self.verify("deposit", update)
 

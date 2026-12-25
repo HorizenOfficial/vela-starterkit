@@ -18,7 +18,7 @@ def snapshot(request, users=1):
     return {
         "requestSubmitteds": [row],
         "requestCompleteds": [dict(row, status=0, errorCode=0, applicationFees="35")],
-        "userEvents": [row] * users,
+        "userEvents": [dict(row, id=f"{request}-{i}") for i in range(users)],
         "appEvents": [],
     }
 
@@ -59,6 +59,12 @@ class ReportEventTests(unittest.TestCase):
             bad[field].append(snapshot(self.request)[field][0])
             with self.subTest(field=field), self.assertRaises(SystemExit):
                 self.download(bad)
+
+    def test_download_cannot_swap_an_earlier_event_for_another_log(self):
+        changed = deepcopy(self.after)
+        changed["userEvents"][0]["id"] = "replacement"
+        with self.assertRaisesRegex(SystemExit, "Existing user events"):
+            self.download(self.after, changed)
 
     def test_download_must_preserve_old_rows_and_report_counts(self):
         for field in ("requestSubmitteds", "requestCompleteds", "userEvents"):

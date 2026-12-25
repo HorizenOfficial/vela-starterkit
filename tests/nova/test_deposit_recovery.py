@@ -26,7 +26,7 @@ class RecoveryTests(unittest.TestCase):
                 recovery.timeout_id(CompletedProcess([], status, waiting + output, error))
 
     def test_reject_duplicate_missing_or_mismatched_events(self):
-        row = dict(requestId=self.request, status=0, errorCode=0, applicationFees="35")
+        row = dict(requestId=self.request, status=0, errorCode=0, applicationFees="35", id="deposit-log")
         data = dict(requestSubmitteds=[row], requestCompleteds=[row], userEvents=[row])
         state = dict(request=self.request, before={field: [] for field in data})
         self.assertEqual(recovery.verify_events(state, data, True), 35)

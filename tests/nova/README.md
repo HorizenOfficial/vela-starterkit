@@ -45,7 +45,7 @@ The runner reads the deployed contract addresses and verifies Anvil chain 31337,
 | Bob withdraws 0.4 ETH to his own address | 0.4 | 0.2 |
 | Bob claims the pending funds | 0.4 | 0.2 |
 
-For each payment, the test compares event counts by request ID before and after the command. Each request must have one submission and one successful completion. A deposit or withdrawal emits one user event. A private transfer emits two, one for each wallet. Duplicate rows fail the check even if they share a request ID. Nova v0.3.0 can exit with code 0 on failure, so each command must also report its expected result.
+For each payment, the test compares event counts by request ID before and after the command. Each request must have one submission and one successful completion. A deposit or withdrawal emits one user event. A private transfer emits two, one for each wallet. They share a request ID but must have distinct subgraph event IDs. A missing or duplicate event ID fails the check, as does replacing a previously indexed event. Nova v0.3.0 can exit with code 0 on failure, so each command must also report its expected result.
 
 The default ETH scenario checks the UTF-8 byte limit on `--invoice-id` with the same sender, recipient and transfer amount in both attempts.
 
