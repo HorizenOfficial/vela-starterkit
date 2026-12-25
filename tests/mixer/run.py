@@ -31,6 +31,7 @@ def extract_examples(work):
         "4": ("guest/app/app.go", "go", 5),
         "5": ("guest/app/abi.go", "go", 1),
         "6": ("MixerTrigger.sol", "solidity", 1),
+        "7": ("guest/app/testdata/execute.json", "json", 1),
     }
     for step, (filename, lang, count) in sources.items():
         blocks = re.findall(r"^```" + lang + r"\n(.*?)^```$", steps.get(step, ""), re.M | re.S)
@@ -83,7 +84,9 @@ def run(work, vela_source, nova_source):
     checkout(work / "nova", nova_source, NOVA_REVISION)
 
     guest = work / "guest"
+    shutil.copyfile(HERE / "app" / "deploy_test.go", guest / "app" / "deploy_test.go")
     command("go", "mod", "tidy", cwd=guest)
+    command("go", "test", "-count=1", "./app", cwd=guest)
     command("tinygo", "build", "-target=wasip1", "-o", "mixer.wasm", ".", cwd=guest)
     for name in ("package.json", "package-lock.json", "Receiver.sol"):
         shutil.copyfile(HERE / name, work / name)

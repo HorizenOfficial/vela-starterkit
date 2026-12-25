@@ -271,26 +271,28 @@ const (
 
 ### Deploy — Store the Trigger Address
 
-`deploy` records the trigger contract address into state. The app will stamp it into withdrawals so the platform knows where to send locked funds.
+`deploy` requires a nonzero `triggerContract` address before the app can accept deposits. The app stores it as the destination for withdrawals to the trigger.
 
 ```go
 func Deploy(appId int64, paramsJSON string) types.DeployResult {
-    var trigger string
+    var params DeployParams
     if paramsJSON != "" {
-        var params DeployParams
         if err := json.Unmarshal([]byte(paramsJSON), &params); err != nil {
             return types.DeployResult{Error: fmt.Sprintf("failed to parse deploy params: %v", err)}
         }
-        if params.TriggerContract != "" {
-            addr, err := types.HexToAddress(params.TriggerContract)
-            if err != nil {
-                return types.DeployResult{Error: fmt.Sprintf("invalid trigger address %q: %v", params.TriggerContract, err)}
-            }
-            trigger = addr.Hex()
-        }
+    }
+    if params.TriggerContract == "" {
+        return types.DeployResult{Error: "deploy: triggerContract is required"}
+    }
+    addr, err := types.HexToAddress(params.TriggerContract)
+    if err != nil {
+        return types.DeployResult{Error: fmt.Sprintf("invalid trigger address %q: %v", params.TriggerContract, err)}
+    }
+    if addr == (types.Address{}) {
+        return types.DeployResult{Error: "deploy: triggerContract cannot be the zero address"}
     }
 
-    stateJSON, _ := json.Marshal(newInitialState(appId, trigger))
+    stateJSON, _ := json.Marshal(newInitialState(appId, addr.Hex()))
     return types.DeployResult{State: stateJSON, Fuel: types.NewUint256(5)}
 }
 
@@ -694,7 +696,7 @@ Three distinct encodings cross the boundary — get these exactly right or the r
   "execute": {
     "target": "0x1234567890abcdef1234567890abcdef12345678",
     "value": "0x6f05b59d3b20000",
-    "data": "0xa9059cbb..."
+    "data": "0x"
   }
 }
 ```
@@ -764,7 +766,7 @@ A trigger app requires the trigger address to be registered in **two** places (s
        triggerAddr)
 ```
 
-Both must point at the same contract. If only the on-chain side is set, the app never emits withdrawals to the trigger; if only the WASM side is set, the endpoint never calls the trigger.
+Use the same address in both places. The guest rejects a missing, malformed or zero address but cannot check the on-chain mapping. Without on-chain registration the endpoint never calls the trigger.
 
 ---
 

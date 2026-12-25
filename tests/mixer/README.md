@@ -22,7 +22,9 @@ The runner builds the guide separately, then creates a temporary Go workspace fo
 
 ## Deployment
 
-Each case deploys `MixerTrigger` and passes its address to Nova twice. The `--trigger` flag registers the contract with ProcessorEndpoint. The `triggerContract` field in `--deploy-payload` tells the Mixer which contract can send callbacks.
+Before compiling the WASM module, the runner tests the extracted Go code. Deployment must reject a missing, empty, malformed or zero trigger address without creating state. With a valid address, the runner funds the account and checks that the guide's Step 7 payload produces one withdrawal to that trigger.
+
+Each integration case deploys `MixerTrigger` and passes its address to Nova twice. The `--trigger` flag registers the contract with ProcessorEndpoint. The `triggerContract` field in `--deploy-payload` sets the withdrawal destination in the Mixer.
 
 The test uses the wallet's flag parser and calls `DeployAppCommand.Exec` directly so a confirmation timeout fails the test even if Nova saved the application ID. It checks the ID in the temporary wallet configuration, waits for application state and verifies both directions of the on-chain application and trigger mapping.
 
