@@ -1,4 +1,4 @@
-# Vela TypeScript Client Library (v0.3.0)
+# Vela TypeScript Client Library
 
 The `@horizen/vela-common-ts` library provides everything a browser application needs to interact with the Vela CCE platform: key derivation from a wallet, payload encryption, request submission, event decryption, and withdrawal collection. It is designed for browser environments using the Web Crypto API.
 
@@ -11,12 +11,27 @@ Source code: https://github.com/HorizenOfficial/vela-common-ts
 ## Installation
 
 ```bash
-npm install @horizen/vela-common-ts ethers
+npm install @horizen/vela-common-ts@0.2.0 ethers@6
 ```
 
-The package is published under the `@horizen/` scope. `ethers` v6 is a peer dependency (used for wallet integration and contract interaction).
+The browser examples use the npm package `@horizen/vela-common-ts` at 0.2.0 and its peer dependency `ethers` v6. The Vela contracts have their own version number (v0.3.0 in this guide).
 
-> **Compatibility:** version 0.3.0 of the library targets the Vela v0.3.0 contracts. Vela is deployed on Base (Base Sepolia for testing); any chain it runs on must be at the Cancun hardfork or later.
+Use TypeScript 5.7 or later to type-check the SDK declarations. They use generic typed arrays such as `Uint8Array<ArrayBuffer>`. For a browser app built with a bundler, merge these options into `tsconfig.json`.
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "customConditions": ["browser"]
+  }
+}
+```
+
+The SDK exports `ethersSignerFromBrowser` through its `browser` entry point. Without that condition, TypeScript can select the Node declarations and report TS2305. Make sure your bundler also uses the `browser` condition when building for the web.
+
+Vela is deployed on Base (Base Sepolia for testing). The chain must support the Cancun hard fork or later.
 
 ---
 
@@ -27,7 +42,7 @@ A typical user interaction follows this flow:
 ```
 1. Connect wallet           →  ethersSignerFromBrowser()
 2. Initialize client        →  new VelaClient(signer, ...)
-3. Register encryption key  →  submitRequest(ASSOCIATEKEY, ...)
+3. Register encryption key  →  submitRequest(ASSOCIATEKEY, ...) → wait for RequestCompleted
 4. Encrypt & send request   →  encryptForTee(payload) → submitRequest(PROCESS, ...)
 5. Wait for completion      →  getRequestCompletedEvent(requestId, ...)
 6. Decrypt response events  →  getCurrentUserEvents(...) or fetchAndDecryptUserEvents(...)
@@ -152,7 +167,7 @@ const jwk = await exportPrivateKeyToJWK(keyPair.privateKey);
 
 ## Registering Your Key (Associate Key)
 
-Before you can receive encrypted events or submit encrypted payloads, your P-521 public key must be registered on-chain via an `ASSOCIATEKEY` request.
+Before you can receive encrypted events or submit encrypted payloads, register your P-521 public key with an `ASSOCIATEKEY` request. The transaction receipt confirms submission. Use [`waitForSuccess`](#waiting-for-completion) from the [payments module](#deposit-funding-your-account) to check that registration succeeded before using the key.
 
 The `ASSOCIATEKEY` payload is either:
 - **133 bytes** — raw uncompressed P-521 public key only, or
@@ -165,8 +180,10 @@ import {
   hexToBytes,
   ETH_TOKEN,
   PROTOCOL_VERSION,
-  buildAssociateKeyPayload,
+  // For option B, also import these helpers.
+  // buildAssociateKeyPayload, generateSeed, encryptSeed, importPublicKeyFromHex,
 } from "@horizen/vela-common-ts";
+import { waitForSuccess } from "./payments.js";
 
 const keyPair = await client.getSignerKeyPair();
 const publicKeyHex = await exportPublicKeyToHex(keyPair.publicKey);
@@ -190,6 +207,7 @@ const receipt = await client.submitRequestAndWaitForRequestId(
   maxFee                     // max fee in wei
 );
 
+await waitForSuccess(client, receipt);
 console.log("Key registered, requestId:", receipt.requestId);
 ```
 
@@ -199,38 +217,183 @@ The Executor stores your public key (and optional subtype seed) in the applicati
 
 ## Submitting Requests
 
-### Encrypt and Submit
+The [Nova payment app](./2_private-transfer-app.md) uses `PROCESS` for two different operations. A deposit moves a public asset into the app. A private transfer spends a balance already in the app. The outer `tokenAddress` and `assetAmount` describe the **deposit**. They do not select the asset to transfer between users.
+
+### Deposit (Funding Your Account)
+
+Save the deposit, private transfer, [completion helper and payment example](#waiting-for-completion) together in `payments.ts`. They use the API shared by the [npm package at 0.2.0](https://www.npmjs.com/package/@horizen/vela-common-ts/v/0.2.0) and the [v0.3.0 source](https://github.com/HorizenOfficial/vela-common-ts/blob/v0.3.0/src/blockchain/client.ts). Amounts are in the asset's smallest units. The fee budget is always in wei. Check that `applicationId` fits in `uint64` and that `amount` and `maxFee` each fit in `uint256` before approving tokens or encrypting a transfer.
+
+For a deposit alone, send an empty payload. The app credits the sender without executing a transfer. For ERC-20 deposits, both the platform and the app must allow the token. This example assumes a fresh allowance and approves exactly the deposit amount.
 
 ```typescript
-import { RequestType, stringToBytes, ETH_TOKEN, PROTOCOL_VERSION } from "@horizen/vela-common-ts";
+import {
+  ETH_TOKEN, PROTOCOL_VERSION, RequestType, stringToBytes, type VelaClient,
+} from "@horizen/vela-common-ts";
+import { Contract, isAddress, isError, isHexString, parseUnits, toQuantity } from "ethers";
 
-// 1. Build your payload (application-specific JSON)
-const payload = JSON.stringify({
-  type: "transfer",
-  transfer: {
-    to: "0x1234567890abcdef1234567890abcdef12345678",
-    amount: "0x6f05b59d3b20000",  // 0.5 ETH in hex
-    invoice_id: "INV-2025-001"     // optional tracking ID
+type Transaction = Awaited<ReturnType<VelaClient["submitRequest"]>>;
+type Submission = Awaited<ReturnType<VelaClient["submitRequestAndWaitForRequestId"]>>;
+type PaymentStage = "deposit" | "transfer";
+
+export class ReceiptInterrupted<T> extends Error {
+  constructor(
+    readonly stage: "approval" | PaymentStage,
+    readonly hash: string,
+    cause: unknown,
+    readonly resume: () => Promise<T>,
+  ) {
+    super(`Could not confirm ${stage} transaction ${hash}`, { cause });
   }
-});
+}
 
-// 2. Encrypt for TEE (ECDH with TEE's public key)
-const encryptedPayload = await client.encryptForTee(
-  stringToBytes(payload)
-);
+async function mined(
+  tx: Transaction, stage: "approval" | PaymentStage, resume: () => Promise<Submission>,
+) {
+  let receipt;
+  try {
+    receipt = await tx.wait();
+  } catch (cause) {
+    if (isError(cause, "CALL_EXCEPTION") || isError(cause, "TRANSACTION_REPLACED")) throw cause;
+    throw new ReceiptInterrupted(stage, tx.hash, cause, resume);
+  }
+  if (!receipt) throw new ReceiptInterrupted(stage, tx.hash, new Error("No receipt yet"), resume);
+  if (receipt.hash !== tx.hash || receipt.status !== 1) {
+    throw new Error(`Expected a successful receipt for ${tx.hash}`);
+  }
+  return receipt;
+}
 
-// 3. Submit on-chain (ETH example)
-const receipt = await client.submitRequestAndWaitForRequestId(
-  PROTOCOL_VERSION,        // protocol version
-  applicationId,           // application ID
-  RequestType.PROCESS,     // request type
-  encryptedPayload,        // encrypted payload
-  ETH_TOKEN,               // token address (0x0 = native ETH)
-  assetAmount,             // asset amount in wei (bigint)
-  maxFee                   // max fee in wei (bigint)
-);
+async function submitted(
+  tx: Transaction, stage: PaymentStage, applicationId: bigint,
+): Promise<Submission> {
+  const receipt = await mined(tx, stage, () => submitted(tx, stage, applicationId));
+  const ids = receipt.logs.flatMap(log =>
+    log.address === tx.to && "eventName" in log && log.eventName === "RequestSubmitted" &&
+    log.args.applicationId === applicationId && log.args.sender === tx.from
+      ? [log.args.requestId] : [],
+  );
+  if (ids.length !== 1 || !isHexString(ids[0], 32)) {
+    throw new Error(`Expected one matching RequestSubmitted in ${tx.hash}`);
+  }
+  return { requestId: ids[0], transactionReceipt: receipt };
+}
 
-console.log("Request submitted, id:", receipt.requestId);
+function requireUint(value: bigint, bits: 64 | 256, label: string) {
+  if (typeof value !== "bigint" || value < 0n || value >= (1n << BigInt(bits))) {
+    throw new RangeError(`${label} must fit in uint${bits}`);
+  }
+}
+
+function requireRequestFields(applicationId: bigint, maxFee: bigint) {
+  requireUint(applicationId, 64, "applicationId");
+  requireUint(maxFee, 256, "maxFee");
+}
+
+function requireNonzeroAddress(value: string, label: string) {
+  if (!isHexString(value, 20) || !isAddress(value) || value === ETH_TOKEN) {
+    throw new Error(`Expected a nonzero hex address for ${label}`);
+  }
+}
+
+export async function deposit(
+  client: VelaClient, applicationId: bigint, tokenAddress: string,
+  amount: bigint, maxFee: bigint,
+) {
+  requireRequestFields(applicationId, maxFee);
+  requireUint(amount, 256, "amount");
+  if (tokenAddress === ETH_TOKEN) requireUint(amount + maxFee, 256, "amount + maxFee");
+
+  async function submit() {
+    const tx = await client.submitRequest(
+      PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
+      new Uint8Array(0), tokenAddress, amount, maxFee,
+    );
+    return submitted(tx, "deposit", applicationId);
+  }
+  if (tokenAddress === ETH_TOKEN) return submit();
+  requireNonzeroAddress(tokenAddress, "token");
+  if (amount === 0n) throw new RangeError("ERC-20 deposit amount must be positive");
+
+  const approval = await client.approveToken(tokenAddress, amount);
+  const token = new Contract(tokenAddress, [
+    "function approve(address spender, uint256 amount) returns (bool)",
+    "function allowance(address owner, address spender) view returns (uint256)",
+  ], approval.provider);
+  const [spender] = token.interface.decodeFunctionData("approve", approval.data);
+  let funding: Promise<Submission> | undefined;
+
+  function afterApproval(): Promise<Submission> {
+    // Share the receipt and allowance checks before either caller can spend the allowance.
+    return funding ??= checkApproval().catch(error => {
+      if (error instanceof ReceiptInterrupted) funding = undefined;
+      throw error;
+    }).then(submit);
+  }
+
+  async function checkApproval() {
+    await mined(approval, "approval", afterApproval);
+    let allowance: bigint;
+    try {
+      allowance = await token.allowance(approval.from, spender);
+    } catch (cause) {
+      throw new ReceiptInterrupted("approval", approval.hash, cause, afterApproval);
+    }
+    if (allowance < amount) throw new Error(`Insufficient allowance after ${approval.hash}`);
+  }
+  return afterApproval();
+}
+```
+
+Use `submitRequest` to keep the transaction hash while waiting for a receipt. The ethers contract decodes the receipt logs. Match the processor, application and sender before reading the request ID. If you call `deposit` or `privateTransfer` directly, resuming a `ReceiptInterrupted` returns the submission. The [payment example](#waiting-for-completion) also waits for app completion.
+
+For ETH deposits the SDK sends `amount + maxFee` as the transaction value, so the sum must also fit in `uint256`. For ERC-20 it sends only `maxFee` in ETH and the processor pulls the approved tokens with `transferFrom`. The processor rejects zero ERC-20 deposits, so check that the amount is positive before calling `approveToken`.
+
+### Encrypt and Submit
+
+Wait for the deposit to [complete successfully](#waiting-for-completion) before spending it. If the sender already has enough private funds, skip the deposit. Both users must have registered their keys in this app.
+
+Put the asset address and amount **inside** the transfer instruction. `toQuantity` converts the bigint into a hexadecimal string for Nova's JSON format. Pass `ETH_TOKEN` and `0n` outside the encrypted payload for both ETH and ERC-20 transfers. Only the fee budget is sent, and no new token approval is needed. Nova accepts up to 100 UTF-8 bytes for `invoice_id`. Check its encoded size before encrypting.
+
+```typescript
+async function prepareTransfer(
+  client: VelaClient, recipient: string, tokenAddress: string, amount: bigint, invoiceId?: string,
+) {
+  requireNonzeroAddress(recipient, "recipient");
+  if (tokenAddress !== ETH_TOKEN) requireNonzeroAddress(tokenAddress, "token");
+  requireUint(amount, 256, "amount");
+  if (invoiceId !== undefined && stringToBytes(invoiceId).length > 100) {
+    throw new Error("invoice_id exceeds 100 UTF-8 bytes");
+  }
+  const payload = JSON.stringify({
+    type: "transfer",
+    transfer: {
+      to: recipient,
+      tokenAddress,
+      amount: toQuantity(amount),
+      invoice_id: invoiceId,
+    },
+  });
+  return client.encryptForTee(stringToBytes(payload));
+}
+
+async function submitTransfer(
+  client: VelaClient, applicationId: bigint, encrypted: Uint8Array, maxFee: bigint,
+) {
+  const tx = await client.submitRequest(
+    PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
+    encrypted, ETH_TOKEN, 0n, maxFee,
+  );
+  return submitted(tx, "transfer", applicationId);
+}
+
+export async function privateTransfer(
+  client: VelaClient, applicationId: bigint, recipient: string,
+  tokenAddress: string, amount: bigint, maxFee: bigint, invoiceId?: string,
+) {
+  requireRequestFields(applicationId, maxFee);
+  const encrypted = await prepareTransfer(client, recipient, tokenAddress, amount, invoiceId);
+  return submitTransfer(client, applicationId, encrypted, maxFee);
+}
 ```
 
 `encryptForTee()` handles the full encryption flow internally:
@@ -240,28 +403,11 @@ console.log("Request submitted, id:", receipt.requestId);
 4. Derives an AES-256 key via HKDF
 5. Encrypts the payload with AES-256-GCM
 
-For ETH (`tokenAddress === ETH_TOKEN`) the transaction value sent to the contract is `assetAmount + maxFeeValue`. For ERC-20 tokens, the transaction value is only `maxFeeValue` — the asset is pulled via `transferFrom`, so the caller must pre-approve the `ProcessorEndpoint`:
-
-```typescript
-// One-time approval per token (or per session) before ERC-20 submits
-await (await client.approveToken(erc20Address, assetAmount)).wait();
-
-const receipt = await client.submitRequestAndWaitForRequestId(
-  PROTOCOL_VERSION,
-  applicationId,
-  RequestType.PROCESS,
-  encryptedPayload,
-  erc20Address,            // token contract address
-  assetAmount,             // amount to pull via transferFrom
-  maxFee,
-);
-```
-
-Only tokens registered in the on-chain `TokenAllowlist` are accepted.
-
 ### Request Types
 
-```typescript
+The following values are defined by the contracts. The SDK at 0.2.0 exposes the first four values. The v0.3.0 tag also includes `TRUSTPROCESS`.
+
+```text
 enum RequestType {
   DEPLOYAPP = 0,       // deploy a new WASM application
   PROCESS = 1,         // standard request (transfer, withdraw, etc.)
@@ -273,45 +419,187 @@ enum RequestType {
 
 `TRUSTPROCESS` requests show up in `RequestSubmitted` events but cannot be submitted directly: `submitRequest` reverts with `InvalidRequestType`, as it does for `DEPLOYAPP`.
 
-### Deposit (Funding Your Account)
-
-To deposit funds into your application account, submit a `PROCESS` request with a non-zero `assetAmount`:
-
-```typescript
-const receipt = await client.submitRequestAndWaitForRequestId(
-  PROTOCOL_VERSION,
-  applicationId,
-  RequestType.PROCESS,
-  encryptedPayload,      // can be an empty encrypted payload
-  ETH_TOKEN,             // or an ERC-20 address (must be approved first)
-  parseEther("1.0"),     // deposit 1 ETH
-  maxFee
-);
-```
-
-The smart contract takes custody of the asset (native transfer for ETH; `transferFrom` for ERC-20). The WASM application's `deposit()` function credits the user's internal account.
-
 ---
 
 ## Waiting for Completion
 
-After submitting a request, poll for its completion:
+A request ID confirms submission. Wait for status `0n` on the matching `RequestCompleted` event before using a registered key or spending a deposit. For deployments, pass `"deploy"` to check `DeployRequestCompleted` instead. Filter by `receipt.requestId` and leave the application ID filter unset. Use `result.applicationId` only after the matching completion reports status `0n`.
+
+Both SDK methods take the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). The helper makes up to 60 checks, two seconds apart. If polling times out or the event lookup throws, keep the receipt. Check the cause of any lookup error before calling the helper again with the same arguments. This resumes polling without submitting a second transaction.
 
 ```typescript
-const result = await client.getRequestCompletedEvent(
-  receipt.requestId,
-  currentBlock,   // fromBlock (latest end of range)
-  deployBlock     // toBlock (earliest end of range)
-);
+export class ConfirmationInterrupted extends Error {
+  constructor(readonly receipt: Submission, cause: unknown) {
+    super(`Could not check request ${receipt.requestId}`, { cause });
+  }
+}
 
-if (result) {                                     // undefined if not completed yet
-  console.log("Status:", result.status);         // 0n = completed, 1n = failed
-  console.log("Error code:", result.errorCode);  // 0n (ErrorCode.NO_ERROR) if success
-  console.log("Error:", result.errorMessage);     // undefined if success
+export class ConfirmationTimeout extends Error {
+  constructor(readonly receipt: Submission) {
+    super(`Still waiting for request ${receipt.requestId}`);
+  }
+}
+
+export async function waitForSuccess(
+  client: VelaClient,
+  receipt: Submission,
+  kind: "request" | "deploy" = "request",
+) {
+  const { requestId, transactionReceipt: { blockNumber } } = receipt;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    if (attempt > 0) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+    let result;
+    try {
+      result = kind === "deploy"
+        ? await client.getDeployRequestCompletedEvent(undefined, requestId, undefined, blockNumber)
+        : await client.getRequestCompletedEvent(requestId, undefined, blockNumber);
+    } catch (cause) {
+      throw new ConfirmationInterrupted(receipt, cause);
+    }
+    if (result) {
+      if (result.status !== 0n) {
+        throw new Error(`Request ${requestId} failed (${result.errorCode}): ${result.errorMessage}`);
+      }
+      return result;
+    }
+  }
+  throw new ConfirmationTimeout(receipt);
 }
 ```
 
-> Note: `fromBlock` is the upper bound and `toBlock` is the lower bound of the block range to search.
+For example, deposit 1.234567 USDC and pay 0.654321 USDC using a six-decimal test token. Verify the token contract and the registered recipient on your chain first. The example checks both address formats and rejects the zero address before approving tokens. With initially empty accounts, the sender ends up with 0.580246 private USDC and the recipient with 0.654321.
+
+```typescript
+type ResumePayment = () => ReturnType<typeof waitForSuccess>;
+
+export class PaymentInterrupted extends ConfirmationInterrupted {
+  constructor(
+    error: ConfirmationInterrupted,
+    readonly stage: PaymentStage,
+    readonly resume: ResumePayment,
+  ) {
+    super(error.receipt, error.cause);
+  }
+}
+
+export class PaymentTimeout extends ConfirmationTimeout {
+  constructor(
+    receipt: Submission,
+    readonly stage: PaymentStage,
+    readonly resume: ResumePayment,
+  ) {
+    super(receipt);
+  }
+}
+
+export class TransferPreparationInterrupted extends Error {
+  readonly stage = "transfer";
+  constructor(
+    readonly receipt: Submission,
+    cause: unknown,
+    readonly resume: ResumePayment,
+  ) {
+    super(`Could not prepare transfer after deposit ${receipt.requestId}`, { cause });
+  }
+}
+
+export async function payWithTestUsdc(
+  client: VelaClient, applicationId: bigint, recipient: string,
+  usdcAddress: string, maxFee: bigint,
+) {
+  requireNonzeroAddress(usdcAddress, "USDC");
+  requireNonzeroAddress(recipient, "recipient");
+  let payment: ReturnType<ResumePayment> | undefined;
+
+  function startTransfer(receipt: Submission): ReturnType<ResumePayment> {
+    // Only preparation is safe to retry. Keep the shared promise once submission starts.
+    return payment ??= prepareTransfer(
+      client, recipient, usdcAddress, parseUnits("0.654321", 6), "INV-2025-001",
+    ).catch(cause => {
+      payment = undefined;
+      throw new TransferPreparationInterrupted(receipt, cause, () => startTransfer(receipt));
+    }).then(encrypted => track("transfer", submitTransfer(client, applicationId, encrypted, maxFee)));
+  }
+
+  async function track(stage: PaymentStage, pending: Promise<Submission>): ReturnType<ResumePayment> {
+    let receipt: Submission;
+    try {
+      receipt = await pending;
+    } catch (error) {
+      if (!(error instanceof ReceiptInterrupted)) throw error;
+      throw new ReceiptInterrupted(error.stage, error.hash, error.cause,
+        () => track(stage, error.resume()));
+    }
+    return confirm(stage, receipt);
+  }
+
+  async function confirm(stage: PaymentStage, receipt: Submission): ReturnType<ResumePayment> {
+    const resume = () => confirm(stage, receipt);
+    let result;
+    try {
+      result = await waitForSuccess(client, receipt);
+    } catch (error) {
+      if (error instanceof ConfirmationTimeout) {
+        throw new PaymentTimeout(receipt, stage, resume);
+      }
+      if (error instanceof ConfirmationInterrupted) {
+        throw new PaymentInterrupted(error, stage, resume);
+      }
+      throw error;
+    }
+    if (stage === "transfer") return result;
+    return startTransfer(receipt);
+  }
+
+  return track("deposit", deposit(
+    client, applicationId, usdcAddress, parseUnits("1.234567", 6), maxFee,
+  ));
+}
+```
+
+Calling `payWithTestUsdc` again starts a new payment. Keep the most recent error and use its `resume()` function to continue the original payment.
+
+- `ReceiptInterrupted` retains the stage and transaction hash. It can occur while waiting for the approval, deposit or transfer receipt or reading the allowance. Resume waits for the same transaction. After approval, the example checks the current allowance before depositing.
+- `TransferPreparationInterrupted` retains the confirmed deposit receipt. For example, reading the TEE public key can fail before the transfer is sent. Once connectivity returns, resume prepares the transfer again and submits it once. It skips approval and deposit.
+- `PaymentTimeout` means the polling window ended without a matching completion event.
+- `PaymentInterrupted` means the event lookup threw an error. Both completion errors retain the stage and request receipt. Once a transfer has been submitted, resuming its confirmation only checks the original request.
+
+Inspect the cause before resuming. Reconnect to the same chain and account first. A reverted or replaced transaction, a missing or ambiguous request ID, or a confirmed rejection requires separate handling. If the send itself fails before returning a hash, reconcile the wallet history before making another payment.
+
+This caller allows one more polling window after a timeout. It passes interrupted lookups and transfer preparation failures back to the UI.
+
+```typescript
+import {
+  payWithTestUsdc, PaymentTimeout, PaymentInterrupted, ReceiptInterrupted, TransferPreparationInterrupted,
+} from "./payments.js";
+
+const result = await payWithTestUsdc(
+  client, applicationId, recipient, usdcAddress, maxFee,
+).catch((error: unknown) => {
+  if (error instanceof ReceiptInterrupted) {
+    console.error("Check transaction", error.stage, error.hash, error.cause);
+    throw error;
+  }
+  if (error instanceof TransferPreparationInterrupted) {
+    console.error("Transfer not sent after deposit", error.receipt.requestId, error.cause);
+    throw error;
+  }
+  if (error instanceof PaymentInterrupted) {
+    console.error("Confirmation interrupted", error.stage, error.receipt.requestId, error.cause);
+    throw error;
+  }
+  if (!(error instanceof PaymentTimeout)) throw error;
+  console.log("Pending", error.stage, error.receipt.requestId);
+  return error.resume();
+});
+console.log("Payment confirmed", result.requestId);
+```
+
+This example keeps the continuation in memory. It does not survive a page reload. After a reload, check the original requests before starting another payment.
+
+For ETH, pass `ETH_TOKEN` to both functions and use `parseEther` from ethers, for example `parseEther("1")` for the deposit and `parseEther("0.6")` for the payment.
 
 Several requests of the same application can be settled in a single transaction (batch execution). Each request still gets its own `RequestCompleted`, `UserEvent`, `AppEvent`, `Refund` and `Withdrawal` events, so lookups by `requestId` work as usual — but do not assume one completed request per transaction or per block. Trigger requests, deploys and requests of apps with a trigger contract are always settled one per transaction.
 
@@ -319,7 +607,7 @@ Requests are also not processed in global submission order: each application has
 
 ### Error Codes
 
-`ErrorCode` mirrors the contracts' `Structs.ErrorCode`. `RequestResult.errorCode` is a `bigint` and the subgraph's `errorCode` is a `number`; compare with e.g. `Number(result.errorCode) === ErrorCode.WRONG_KEY_SENT`.
+The browser SDK at 0.2.0 does not export `ErrorCode`. Define the enum below locally to match the contract's `Structs.ErrorCode`. When present, `RequestResult.errorCode` is a `bigint` and the subgraph's `errorCode` is a `number`. For example, compare `Number(result.errorCode) === ErrorCode.WRONG_KEY_SENT`.
 
 ```typescript
 enum ErrorCode {
@@ -344,20 +632,22 @@ enum ErrorCode {
 
 ## Decrypting Events
 
-Events are the primary way the application communicates results back to users. Each event is encrypted with the target user's P-521 public key; only the intended recipient can decrypt it.
+Each `UserEvent` is encrypted for its recipient. In [Nova](./2_private-transfer-app.md), the event type (for example, `deposit` or `transfer_received`) is inside the encrypted JSON. The indexed `eventSubType` is a separate `bytes32` value. It is zero for a user who registered only a public key. If the user also registered a subtype seed, the Executor derives an opaque value from it.
+
+The following examples query one completed request and filter by `type` after decryption. Set `depositRequestId` to the `requestId` returned by `deposit` and `transferRequestId` to the one returned by `privateTransfer`. Both examples work with either registration method.
 
 ### Option A: Direct Contract Query
 
 ```typescript
-import { encodeBytes32String } from "ethers";
+import { bytesToString } from "@horizen/vela-common-ts";
 
 const events = await client.getCurrentUserEvents(
   currentBlock,                        // fromBlock (upper bound)
   deployBlock,                         // toBlock (lower bound)
   applicationId,
-  undefined,                           // requestId filter (or undefined)
-  encodeBytes32String("deposit"),      // eventSubType — must be a bytes32 hex (or undefined for all)
-  (data) => true,                      // filter function on decrypted payload
+  depositRequestId,                    // use the depositor's client
+  undefined,                           // any eventSubType
+  data => JSON.parse(bytesToString(data)).type === "deposit",
   false                                // stopAtFirst
 );
 
@@ -368,8 +658,6 @@ for (const eventBytes of events) {
 }
 ```
 
-> `eventSubType` in both the contract events (`UserEvent` / `AppEvent`) and the subgraph is an indexed `bytes32`. Pass a bytes32 hex string when querying — `ethers.encodeBytes32String(label)` packs a short ASCII label; use `ethers.decodeBytes32String(hex)` to read one back.
-
 The client internally:
 1. Queries `UserEvent` logs from the `ProcessorEndpoint` contract
 2. Attempts to decrypt each event with the user's private key
@@ -378,7 +666,7 @@ The client internally:
 
 ### Option B: Subgraph Query (Recommended for Production)
 
-For better performance and pagination, use the subgraph client:
+Use the recipient's client and the transfer request ID. The subgraph helper accepts an empty array to omit the subtype filter. It applies the result limit after decryption and filtering.
 
 ```typescript
 import {
@@ -404,18 +692,15 @@ const teePublicKey = await importPublicKeyFromHex(teePublicKeyHex);
 // Get user's private key
 const keyPair = await client.getSignerKeyPair();
 
-// Fetch and decrypt events — eventSubType must be a bytes32 hex
-import { encodeBytes32String } from "ethers";
-
 const events = await fetchAndDecryptUserEvents(
   subgraph,
   teePublicKey,
   keyPair.privateKey,
   applicationId,
-  undefined,                                 // requestId filter (or undefined)
-  encodeBytes32String("transfer_received"),  // eventSubType filter (bytes32 hex, or string[])
-  10,                                        // limit (0 = no limit)
-  (data) => true                             // optional filter on decrypted payload
+  transferRequestId,
+  [],     // any eventSubType
+  10,     // limit (0 = no limit)
+  data => JSON.parse(bytesToString(data)).type === "transfer_received"
 );
 
 for (const eventBytes of events) {
@@ -503,8 +788,14 @@ Deploys go through a dedicated endpoint (`submitDeployRequest`) — not `submitR
 
 ```typescript
 import { PROTOCOL_VERSION } from "@horizen/vela-common-ts";
+import { waitForSuccess } from "./payments.js";
 
-const wasmBytes = await fetch("/payment_app.wasm").then(r => r.arrayBuffer());
+const response = await fetch("/payment_app.wasm");
+if (!response.ok) throw new Error(`WASM download failed (HTTP ${response.status})`);
+const wasmBytes = await response.arrayBuffer();
+if (!wasmBytes.byteLength || !WebAssembly.validate(wasmBytes)) {
+  throw new Error("Expected a valid WASM module");
+}
 const wasmSha256 = new Uint8Array(
   await crypto.subtle.digest("SHA-256", wasmBytes)
 );
@@ -518,19 +809,13 @@ const receipt = await client.submitDeployRequestAndWaitForRequestId(
 
 console.log("Deploy requestId:", receipt.requestId);
 
-// Wait for completion (uses the DeployRequestCompleted event, not RequestCompleted)
-const deployResult = await client.getDeployRequestCompletedEvent(
-  undefined,            // applicationId (unknown until completion)
-  receipt.requestId,
-  currentBlock,
-  deployBlock,
-);
-console.log("Assigned applicationId:", deployResult?.applicationId);
+const deployResult = await waitForSuccess(client, receipt, "deploy");
+console.log("Assigned applicationId:", deployResult.applicationId);
 ```
 
-The contract derives a fresh `applicationId` from the request hash; you learn the value from the `DeployRequestCompleted` event.
+Read the assigned `applicationId` only after [`waitForSuccess`](#waiting-for-completion) returns a successful `DeployRequestCompleted` event.
 
-To wire the app to an external trigger contract (which can enqueue `TRUSTPROCESS` requests), use `submitDeployRequestWithTrigger` / `submitDeployRequestWithTriggerAndWaitForRequestId` instead — they take the same arguments plus a `trigger` address:
+To connect an external trigger contract that can enqueue `TRUSTPROCESS` requests, replace just the `const receipt = ...` statement above with the following call. Keep the same `waitForSuccess(client, receipt, "deploy")` check.
 
 ```typescript
 const receipt = await client.submitDeployRequestWithTriggerAndWaitForRequestId(
@@ -546,15 +831,17 @@ const receipt = await client.submitDeployRequestWithTriggerAndWaitForRequestId(
 
 ## Application-level (Plaintext) Events
 
-Some apps emit non-encrypted, app-wide `AppEvent`s alongside per-user `UserEvent`s. These are queried separately:
+Some apps emit public `AppEvent`s alongside per-user `UserEvent`s. The indexed `eventSubType` must match the exact `bytes32` value emitted by the app. This example assumes an app that pads the label `global_state_snapshot` with zeros. For a Nova invoice receipt, pass the receipt hash directly or use `undefined` to omit the subtype filter.
 
 ```typescript
+import { encodeBytes32String } from "ethers";
+
 const appEvents = await client.getAppEvents(
   currentBlock,                 // fromBlock (upper bound)
   deployBlock,                  // toBlock (lower bound)
   applicationId,
   undefined,                    // requestId filter (or undefined)
-  "global_state_snapshot",      // eventSubType filter (or undefined)
+  encodeBytes32String("global_state_snapshot"),
 );
 
 for (const ev of appEvents) {
@@ -591,34 +878,29 @@ if (pending > 0n) {
 
 ## Low-Level Encryption / Decryption
 
-For cases where you need direct control over encryption (e.g., encrypting a deanonymization report, or working outside the `VelaClient`):
+This standalone example uses two temporary key pairs to show what each party needs. The sender uses the recipient's public key to encrypt the message. The recipient uses the sender's public key to decrypt it. Each party keeps its own private key.
 
 ```typescript
 import {
+  generateKeyPair,
   encrypt,
   decrypt,
-  encryptWithAES,
-  decryptWithAES,
-  importPublicKeyFromHex,
   stringToBytes,
   bytesToString,
 } from "@horizen/vela-common-ts";
 
-// Encrypt a message for a known public key (ECDH + AES-256-GCM)
-const receiverPubKey = await importPublicKeyFromHex("04abcdef...");
-const myKeyPair = await client.getSignerKeyPair();
+const sender = await generateKeyPair();
+const recipient = await generateKeyPair();
 
 const ciphertext = await encrypt(
-  myKeyPair.privateKey,
-  receiverPubKey,
+  sender.privateKey,
+  recipient.publicKey,
   stringToBytes("hello world")
 );
-// ciphertext = [12-byte nonce || AES-GCM ciphertext + auth tag]
 
-// Decrypt a received message
 const plaintext = await decrypt(
-  myKeyPair.privateKey,
-  senderPublicKey,
+  recipient.privateKey,
+  sender.publicKey,
   ciphertext
 );
 console.log(bytesToString(plaintext)); // "hello world"
@@ -632,12 +914,15 @@ The encryption scheme:
 
 This format is compatible with the Go implementation in the Executor — messages encrypted in TypeScript can be decrypted by the TEE, and vice versa.
 
-Lower-level AES functions are also available for direct use:
+If you already have an AES-256-GCM `CryptoKey` with both `encrypt` and `decrypt` usages, you can use the AES helpers directly.
 
 ```typescript
-// Encrypt/decrypt with a raw AES-256-GCM CryptoKey
-const encrypted = await encryptWithAES(aesKey, plainBytes);
-const decrypted = await decryptWithAES(aesKey, encrypted);
+import { encryptWithAES, decryptWithAES } from "@horizen/vela-common-ts";
+
+export async function roundTrip(aesKey: CryptoKey, plainBytes: Uint8Array) {
+  const encrypted = await encryptWithAES(aesKey, plainBytes);
+  return decryptWithAES(aesKey, encrypted);
+}
 ```
 
 ---
@@ -671,10 +956,10 @@ import {
 | `encryptForTee(data)` | Encrypt data for the TEE using ECDH |
 | `getTeePublicKey()` | Get the TEE's P-521 public key from the contract |
 | `getSignerKeyPair()` | Derive the user's P-521 key pair from their wallet |
-| `getRequestCompletedEvent(requestId, fromBlock, toBlock)` | Query for PROCESS/DEANONYMIZATION/ASSOCIATEKEY/TRUSTPROCESS completion (returns `RequestResult`, whose `errorCode` is `0n` on success) |
-| `getDeployRequestCompletedEvent(applicationId?, requestId?, fromBlock, toBlock)` | Query for DEPLOYAPP completion |
-| `getCurrentUserEvents(fromBlock, toBlock, applicationId, requestId, eventSubType, filter, stopAtFirst)` | Get and decrypt per-user `UserEvent`s. `eventSubType` is a `bytes32` hex (use `ethers.encodeBytes32String`). |
-| `getAppEvents(fromBlock, toBlock, applicationId, requestId?, eventSubType?)` | Get plaintext application-level `AppEvent`s |
+| `getRequestCompletedEvent(requestId, fromBlock, toBlock)` | Query for PROCESS/DEANONYMIZATION/ASSOCIATEKEY/TRUSTPROCESS completion (returns `RequestResult`, whose `status` is `0n` on success) |
+| `getDeployRequestCompletedEvent(applicationId, requestId, fromBlock, toBlock)` | Query for DEPLOYAPP completion. Supply at least one of `applicationId` and `requestId`. Pass `undefined` for any unused argument. |
+| `getCurrentUserEvents(fromBlock, toBlock, applicationId, requestId, eventSubType, filter, stopAtFirst)` | Decrypt per-user `UserEvent`s and filter their payloads. Pass a `bytes32` hex string or `undefined` for `eventSubType`. |
+| `getAppEvents(fromBlock, toBlock, applicationId, requestId, eventSubType)` | Get plaintext application-level `AppEvent`s. Pass all five arguments. Use `undefined` for each unused filter and a `bytes32` hex string to filter by subtype. |
 | `decryptAndFilterEvents(events, filter, stopAtFirst)` | Decrypt and filter raw contract events |
 | `getPendingClaims(tokenAddress, payee)` | Check pending withdrawal balance per token for an address |
 | `claim(tokenAddress, payee)` | Execute pull-payment claim of pending balance |
@@ -683,8 +968,9 @@ import {
 
 | Export | Description |
 |--------|-------------|
-| `RequestType` | `DEPLOYAPP`, `PROCESS`, `DEANONYMIZATION`, `ASSOCIATEKEY`, `TRUSTPROCESS` (see [Request Types](#request-types)) |
-| `ErrorCode` | Mirrors `Structs.ErrorCode` (see [Error Codes](#error-codes)) |
+| `RequestType` | `DEPLOYAPP`, `PROCESS`, `DEANONYMIZATION`, `ASSOCIATEKEY` |
+
+For the additional contract value `TRUSTPROCESS` and the local `ErrorCode` enum, see [Request Types](#request-types) and [Error Codes](#error-codes).
 
 ### Crypto Exports
 
@@ -708,7 +994,7 @@ import {
 
 | Export | Description |
 |--------|-------------|
-| `createSubgraphClient(endpoint, timeoutMs)` | Create a subgraph client instance |
+| `createSubgraphClient(endpoint, timeoutMs?)` | Create a subgraph client instance |
 | `fetchAndDecryptUserEvents(client, teePubKey, privKey, appId, requestId, subType, limit, filter?)` | Fetch and decrypt events with pagination (`requestId` may be `undefined`; `subType` is a bytes32 hex or `string[]`) |
 | `userEventSortKey(event)` | Compute sort key for pagination cursor |
 | `MockSubgraphClient` | Mock implementation for testing |
