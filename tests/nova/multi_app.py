@@ -2,29 +2,36 @@
 
 import re
 import sys
+from collections import Counter
 
 from erc20 import NATIVE, SUPPLY, USDC, amount, calldata, check, deploy_token, read, send
 from wallet import (
     ACCOUNT, ETH, GRAPH, check_chain, claim, cli, deploy_app, events, pending, post,
-    register, run_wallet, select_wallet, setup_wallets, submitted, verify_request, withdraw,
+    register, run_wallet, select_wallet, setup_wallets, submitted, verify_event_counts,
+    verify_request, withdraw,
 )
 
 
-def check_requests(previous, stage, changed_app):
+def check_requests(previous, stage, changed_app, *, user_count=1):
     """Only the targeted app can gain a request. Events must stay with that app."""
     seen = set()
     for app, before in previous.items():
         data = events(app)
         ids = submitted(data)
-        check(f"{stage} app {app} new requests", len(ids - before), int(app == changed_app))
-        check(f"{stage} app {app} lost requests", before - ids, set())
+        new = ids - submitted(before)
+        check(f"{stage} app {app} new requests", len(new), int(app == changed_app))
+        verify_event_counts(before, data, next(iter(new), None), user_count=user_count)
+        # Neither app issues invoice receipts in these scenarios.
+        check(f"{stage} app {app} app events",
+              Counter(row["requestId"] for row in data["appEvents"]),
+              Counter(row["requestId"] for row in before["appEvents"]))
         if seen & ids:
             raise SystemExit(f"{stage}: request ID shared by multiple apps")
-        for key in ("requestCompleteds", "userEvents"):
+        for key in ("requestCompleteds", "userEvents", "appEvents"):
             if any(row["requestId"] not in ids for row in data[key]):
                 raise SystemExit(f"{stage}: {key} without a submission in app {app}")
         seen.update(ids)
-        previous[app] = ids
+        previous[app] = data
 
 
 def rejected_deposit(processor, token, alice, apps, units):
@@ -93,14 +100,14 @@ def main(processor, authenticator, mode=None):
     # keys, processor and token contract, so only the application ID changes.
     assets = {"ETH": (NATIVE, 18, ()), "USDC": (token, 6, USDC)}
     private = {(app, symbol): (0, 0) for app in apps for symbol in assets}
-    requests = {app: submitted(events(app)) for app in apps}
+    requests = {app: events(app) for app in apps}
     select_wallet(bob)
     due = {"ETH": pending(), "USDC": 0}
     paid_usdc = 0
     alice_public = SUPPLY
 
-    def snapshot(stage, changed_app=None, alice_refund=0):
-        check_requests(requests, stage, changed_app)
+    def snapshot(stage, changed_app=None, alice_refund=0, *, user_count=1):
+        check_requests(requests, stage, changed_app, user_count=user_count)
         for symbol, (contract, decimals, args) in assets.items():
             total = 0
             for app in apps:
@@ -149,7 +156,7 @@ def main(processor, authenticator, mode=None):
                 # The processor accepts USDC globally. Only A excludes it.
                 alice_eth = rejected_deposit(processor, token, alice, apps, deposit)
                 alice_public -= deposit
-                snapshot("Rejected USDC", first, alice_refund=deposit)
+                snapshot("Rejected USDC", first, alice_refund=deposit, user_count=0)
                 select_wallet(alice)
                 claim(ACCOUNT, processor, deposit, token)
                 alice_public += deposit
@@ -171,7 +178,7 @@ def main(processor, authenticator, mode=None):
         verify_request(app, "privatetransfer", *args, "--to", address, "-a", amount(transfer, decimals) + suffix,
                        expected=r"^Private transfer completed successfully$")
         private[app, symbol] = deposit - transfer, transfer
-        snapshot(f"Transfer {app} {symbol}", app)
+        snapshot(f"Transfer {app} {symbol}", app, user_count=2)
 
     for app, symbol, _, _, units in payments:
         _, decimals, args = assets[symbol]

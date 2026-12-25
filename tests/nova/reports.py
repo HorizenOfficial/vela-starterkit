@@ -10,7 +10,8 @@ from pathlib import Path
 from erc20 import NATIVE, calldata, check, read, send
 from wallet import (
     ACCOUNT, ETH, check_chain, cli, events, invoice_transfer, pending, private_balance,
-    register_funded_wallet, select_wallet, setup_wallets, submitted, verify_request, withdraw,
+    register_funded_wallet, select_wallet, setup_wallets, submitted, verify_payment_events,
+    verify_request, withdraw,
 )
 
 
@@ -55,7 +56,7 @@ def check_encrypted_copy(app, auditor, request, report_id, expected):
 
 
 def report(app, auditor, kind, *args, encrypted_copy=False):
-    before = submitted(events(app))
+    before = events(app)
     match = cli(
         "requestreport", "--report-type", kind, *args,
         expected=rf"^Deanonymization request completed successfully\. Report id: {app}_(?:0x)?([0-9a-fA-F]{{64}})$",
@@ -68,9 +69,7 @@ def report(app, auditor, kind, *args, encrypted_copy=False):
         data = events(app)
         rows = [row for row in data["requestCompleteds"] if row["requestId"] == request]
         if rows and request in submitted(data):
-            check("new report submission", submitted(data) - before, {request})
-            check("report completions", len(rows), 1)
-            check("report status", (rows[0]["status"], rows[0]["errorCode"]), (0, 0))
+            verify_payment_events(before, data, request, user_count=0)
             break
         time.sleep(1)
     else:
@@ -89,7 +88,7 @@ def report(app, auditor, kind, *args, encrypted_copy=False):
     check("authority", payload["authority"].lower(), auditor.lower())
     if encrypted_copy:
         check_encrypted_copy(app, auditor, request, report_id, payload["reportData"])
-        check("downloads submitted no requests", submitted(events(app)), before | {request})
+    verify_payment_events(before, events(app), request, user_count=0)
     print("Verified", kind, request, "status=0 errorCode=0")
     return payload["reportData"]
 

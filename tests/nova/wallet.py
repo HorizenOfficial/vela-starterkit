@@ -85,20 +85,26 @@ def submitted(data):
     return {row["requestId"] for row in data["requestSubmitteds"]}
 
 
-def verify_payment_events(before, data, request_id, *, user_count=1, complete=True):
+def verify_event_counts(before, data, request_id, *, user_count, complete=True):
     """Match the exact change in event counts, including repeated rows with the same ID."""
     for field in ("requestSubmitteds", "requestCompleteds", "userEvents"):
         expected = Counter(row["requestId"] for row in before[field])
-        if request_id in expected:
-            raise SystemExit("Payment request ID already existed before submission")
+        if request_id is not None and request_id in expected:
+            raise SystemExit("Request ID already existed before submission")
         actual = Counter(row["requestId"] for row in data[field])
-        if complete:
-            expected[request_id] += user_count if field == "userEvents" else 1
-        elif field == "requestSubmitteds" and request_id in actual:
+        if request_id is not None and complete:
+            count = user_count if field == "userEvents" else 1
+            if count:
+                expected[request_id] += count
+        elif not complete and field == "requestSubmitteds" and request_id in actual:
             # During a timeout the subgraph may still trail the mined submission.
             expected[request_id] += 1
         if actual != expected:
-            raise SystemExit(f"Unexpected {field} counts for payment {request_id}")
+            raise SystemExit(f"Unexpected {field} counts for request {request_id}")
+
+
+def verify_payment_events(before, data, request_id, *, user_count=1, complete=True):
+    verify_event_counts(before, data, request_id, user_count=user_count, complete=complete)
     if complete:
         row = next(row for row in data["requestCompleteds"] if row["requestId"] == request_id)
         if row["status"] != 0 or row["errorCode"] != 0:

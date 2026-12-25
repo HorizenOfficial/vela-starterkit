@@ -232,7 +232,7 @@ This ETH scenario uses the three pinned Nova release files. It registers a third
 4. Use the actual timestamps in seconds to test inclusive boundaries, an exact second and empty windows before and after the activity. When payments share a second, keep every matching record in nonce order. Balances must stay current even when the transaction list is empty.
 5. Download the balance report again and recheck both wallets, custody and Bob's pending payment.
 
-For each of the nine reports, match the wallet's report ID to a new submission and a successful completion in the subgraph. Download and decrypt the report with the auditor's wallet, then check the application ID, request ID and authority address. The test covers both the raw hex ID and the ID prefixed by the application number.
+For each of the nine reports, match the wallet's report ID to exactly one new submission, one successful completion and zero new user events in the subgraph. Repeat the counts after downloading and check that previous requests keep their original counts. Download and decrypt the report with the auditor's wallet, then check the application ID, request ID and authority address. The test covers both the raw hex ID and the ID prefixed by the application number.
 
 For the first balance report and Alice's unfiltered history, fetch the same report again with `--decrypt=false`. Check the encrypted envelope and run `decryptreport --path` with the auditor's wallet. The decoded JSON must match the default download, including the invoice ID in Alice's history. The encrypted file must remain byte-for-byte unchanged, with no new request submitted.
 
@@ -291,7 +291,7 @@ Use the same four files as the mock USDC test.
 python tests/nova/run.py ../nova-artifacts --multi-app
 ```
 
-Alice deploys the same payment app twice on one processor. Alice and Bob register the same keys with both application IDs. Both apps use a single six-decimal mock USDC contract. The test alternates between the apps and uses distinct amounts to make a mix-up visible.
+Alice deploys the same payment app twice on one processor. Alice and Bob register the same keys with both application IDs. Both apps use a single six-decimal mock USDC contract. The test alternates between the apps and uses distinct amounts to make a mix-up visible. It counts indexed rows by request ID on both apps after each step. A transfer adds two user events, a successful deposit or withdrawal adds one, and a rejected deposit adds none. Claims and the idle app must leave all counts unchanged.
 
 | App | Asset | Alice deposits | Alice sends Bob | Bob withdraws | Final app custody |
 | --- | --- | ---: | ---: | ---: | ---: |
