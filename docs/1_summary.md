@@ -619,7 +619,7 @@ On Executor restart, the keyset recovery mechanism (controlled by `EXECUTOR_KEYS
 
 ## 7. Deployment Architecture (Docker Compose)
 
-The local development environment runs the full stack via Docker Compose. All images use the `v0.3.0` tag (overridable via the `VELA_IMAGE_TAG` env var).
+The [local Compose file](../dockerfiles/docker-compose.yml) uses `VELA_IMAGE_TAG` for the six `horizen/cce-*` images. An unset or empty value selects `v0.3.0`. Graph Node, PostgreSQL and IPFS use the image references shown below independently of this setting.
 
 ### 7.1 Services
 
@@ -663,14 +663,23 @@ Only the chain RPC (port 8545), authority service (port 8081), and subgraph quer
 
 ### 7.4 Startup Sequence
 
-1. **chain** (Anvil) starts and becomes available
-2. **subgraph-postgres**, **subgraph-ipfs** start (Graph Node infrastructure)
-3. **deployer** connects to the chain, deploys all smart contracts, writes deployed addresses to `vela-skit-deploy-data`, and exits
-4. **subgraph-node** starts, connects to the chain, and becomes healthy
-5. **subgraph-deployer** reads deployed contract addresses, generates a local subgraph manifest, deploys the subgraph, and exits
-6. **executor** starts and waits for Manager connection
-7. **manager** starts, reads deployed contract addresses, connects to the Executor, performs keyset handshake, and begins polling
-8. **authorityservice** starts, reads deployed contract addresses, connects to the subgraph
+Compose starts independent services in parallel. Each row lists the direct dependencies that must meet the indicated condition before the service can start. A dash means there is no requirement in that column.
+
+| Service | Started | Healthy | Exited with code 0 |
+|---------|---------|---------|--------------------|
+| `chain` | — | — | — |
+| `subgraph-postgres` | — | — | — |
+| `subgraph-ipfs` | — | — | — |
+| `executor` | `chain` | — | — |
+| `deployer` | `chain` | — | — |
+| `subgraph-node` | `chain` | `subgraph-postgres`, `subgraph-ipfs` | — |
+| `manager` | `executor` | — | `deployer` |
+| `subgraph-deployer` | — | `subgraph-node` | `deployer` |
+| `authorityservice` | `manager` | — | `deployer`, `subgraph-deployer` |
+
+On the first run, `deployer` writes the contract addresses to `vela-skit-deploy-data`. The Manager can start its handshake with the Executor while `subgraph-deployer` prepares and deploys the subgraph.
+
+A started container may still be initializing. From `dockerfiles/`, run `docker compose ps --all` to check that both deployers exited with code 0 and the other services are running. Use `docker compose logs manager` to confirm that the handshake completed.
 
 ---
 
