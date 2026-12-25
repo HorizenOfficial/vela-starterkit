@@ -42,7 +42,9 @@ It starts a dev chain using [Foundry Anvil](https://getfoundry.sh/anvil/overview
 - **Contracts modified**: rebuild the deployer image, delete both volumes, and restart.
 - **Upgrading from a previous Vela version**: run `docker compose down -v` before `docker compose up`. Otherwise the deployer finds the old contracts on the existing chain, skips deployment, and the new Manager and Executor run against the old contracts.
 
-After redeployment, [read the current addresses](#configure-both-wallets) from `/deploy-data/deployed_addresses.env` and update `ProcessorAddress` and `TeeAuthenticatorAddress` in both wallets’ `wallet.conf` files. If the Processor address changed, [deploy the app and register both wallets](#deploy-once-and-register-both-wallets) on the new Processor. Use the resulting `ApplicationID` in both wallets.
+After redeployment, [read the current addresses](#configure-both-wallets) from `/deploy-data/deployed_addresses.env` and update `ProcessorAddress` and `TeeAuthenticatorAddress` in both wallets’ `wallet.conf` files.
+
+If you reset the chain (for example, with `docker compose down -v`), the chain loses the app and its user registrations even if Anvil assigns the same Processor address again. After a chain reset or a change of Processor address, [deploy the app once and register both wallets](#deploy-once-and-register-both-wallets). Use the new `ApplicationID` in both wallets before registering.
 
 ## Make a private ETH transfer with Nova
 
