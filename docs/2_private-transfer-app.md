@@ -771,30 +771,54 @@ Since your code compiles with TinyGo (not standard Go), keep these limitations i
 
 ## Local Development Setup
 
-To test this app with the local dev environment:
+Use a fresh local Anvil environment and the native Linux wallet for this example.
 
-1. Download `payment_app.wasm` from https://github.com/HorizenOfficial/vela-nova/releases/tag/v0.3.0
-3. Start the environment: `cd dockerfiles && cp .env.dev .env && docker compose up`
-4. Download the `novaw-linux` wallet from the same release page
-5. Configure `wallet.conf` (from `wallet.conf.template`):
+1. From the Starter Kit root, start the services with the development configuration. If you already have a configured `.env`, check its settings before starting the services.
+
+    ```bash
+    cd dockerfiles
+    test -f .env || cp .env.dev .env
+    docker compose up -d
     ```
+
+2. Once deployment finishes and the Manager is running, read the contract addresses from the same `dockerfiles/` directory. Repeat this step after redeployment because the addresses can change.
+
+    ```bash
+    docker compose exec -T manager grep -E '^CHAIN_(PROCESSOR|TEEAUTHENTICATOR)_ADDRESS=' /deploy-data/deployed_addresses.env
+    ```
+
+3. Download `payment_app.wasm`, `novaw-linux` and `wallet.conf.template` from [Nova v0.3.0](https://github.com/HorizenOfficial/vela-nova/releases/tag/v0.3.0) into a new directory outside the repository. Run the remaining commands from that directory.
+
+    ```bash
+    umask 077
+    chmod +x novaw-linux
+    cp wallet.conf.template wallet.conf
+    ./novaw-linux generatekeys
+    ```
+
+4. Edit `wallet.conf`. Replace the two address placeholders with the corresponding values from step 2.
+
+    ```properties
     rpcUrl=http://localhost:8545
-    ProcessorAddress=0xa513E6E4b8f2a923D98304ec87F64353C4D5C853
-    TeeAuthenticatorAddress=0xCf7Ed3AccA5a467e9e704C703E8D87F634fB0Fc9
+    ProcessorAddress=<CHAIN_PROCESSOR_ADDRESS>
+    TeeAuthenticatorAddress=<CHAIN_TEEAUTHENTICATOR_ADDRESS>
     AuthorityServiceURL=http://localhost:8081
     SubgraphURL=http://localhost:8000/subgraphs/name/hcce
     ```
-6. Set wallet keys:
-    - `keySecp256k1`: use an Anvil default private key (accounts are pre-funded with 1000 ETH)
-    - `keyP521`: generate with `./novaw-linux generatekeys`
-7. Use an account with `DEPLOYER_ROLE` to deploy the app. Then register the wallet and make a deposit.
+
+    - For `keySecp256k1`, use the local `DEPLOYER_PRIVATE_KEY` from `dockerfiles/.env`. With the default development settings, this is Anvil Account #0, which holds `DEPLOYER_ROLE`. Other funded accounts may lack that role.
+    - Set `keyP521` to the `P521` output from `generatekeys`. Enter both keys without the `0x` prefix. Leave `ApplicationID` blank for deployment. Use these keys only on the local test chain.
+
+5. Check the public balance for the deposit, gas and fees. Wait for each command to succeed before continuing. A successful deployment saves the new `ApplicationID` to `wallet.conf`.
+
     ```bash
-    ./novaw-linux deployapp --wasm /absolute/path/to/payment_app.wasm --max-value-fee "100 wei"
-    ./novaw-linux registeruser
     ./novaw-linux getpublicbalance
-    ./novaw-linux deposit -a "1 ETH"
+    ./novaw-linux deployapp --wasm "$PWD/payment_app.wasm" --max-value-fee "100 wei"
+    ./novaw-linux registeruser
+    ./novaw-linux deposit --amount "1 ETH"
     ./novaw-linux getprivatebalance
     ```
+
     `deployapp` accepts two mutually exclusive options for the constructor params: `--allowed-tokens MOCK,0x...` (ERC-20 symbols/addresses, sent as `{"allowedTokens":[...]}`) or `--deploy-payload '<json>'` (any valid JSON, passed verbatim to `deploy`).
 
 ---
