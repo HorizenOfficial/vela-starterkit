@@ -1,0 +1,69 @@
+# Isolate the smoke test from the default stack and the host.
+x-test: &test
+  restart: "no"
+  container_name: !reset null
+  security_opt: ["no-new-privileges:true"]
+  cpus: 1.0
+  mem_limit: 768m
+  pids_limit: 192
+  logging:
+    driver: local
+    options: {max-size: "4m", max-file: "2"}
+
+networks:
+  inet:
+    internal: true
+
+services:
+  chain:
+    <<: *test
+    ports: !reset []
+  executor:
+    <<: *test
+    mem_limit: 2g
+    privileged: false
+    devices: !reset []
+  manager:
+    <<: *test
+    privileged: false
+    devices: !reset []
+  deployer:
+    <<: *test
+    mem_limit: 1536m
+  subgraph-deployer:
+    <<: *test
+    mem_limit: 1536m
+  authorityservice:
+    <<: *test
+    ports: !reset []
+  subgraph-node:
+    <<: *test
+    ports: !reset []
+    mem_limit: 1g
+  subgraph-postgres:
+    <<: *test
+  subgraph-ipfs:
+    <<: *test
+  nova-test:
+    <<: *test
+    image: python:3.12-slim
+    networks: [pes_network]
+    read_only: true
+    cap_drop: [ALL]
+    user: "1000:1000"
+    working_dir: /wallet
+    tmpfs:
+      - /wallet:exec,nosuid,nodev,size=64m,uid=1000,gid=1000,mode=0700
+    command: ["sleep", "1200"]
+  node-test:
+    <<: *test
+    profiles: [confirmations]
+    image: node:20-slim
+    networks: [pes_network]
+    read_only: true
+    cap_drop: [ALL]
+    user: "1000:1000"
+    working_dir: /work
+    tmpfs:
+      - /work:noexec,nosuid,nodev,size=32m,uid=1000,gid=1000,mode=0700
+    command: ["sleep", "1200"]
