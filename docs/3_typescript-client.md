@@ -221,7 +221,7 @@ The [Nova payment app](./2_private-transfer-app.md) uses `PROCESS` for two diffe
 
 ### Deposit (Funding Your Account)
 
-Save the deposit, private transfer, [completion helper and payment example](#waiting-for-completion) together in `payments.ts`. They use the API shared by the [npm package at 0.2.0](https://www.npmjs.com/package/@horizen/vela-common-ts/v/0.2.0) and the [v0.3.0 source](https://github.com/HorizenOfficial/vela-common-ts/blob/v0.3.0/src/blockchain/client.ts). Amounts are in the asset's smallest units. The fee budget is always in wei.
+Save the deposit, private transfer, [completion helper and payment example](#waiting-for-completion) together in `payments.ts`. They use the API shared by the [npm package at 0.2.0](https://www.npmjs.com/package/@horizen/vela-common-ts/v/0.2.0) and the [v0.3.0 source](https://github.com/HorizenOfficial/vela-common-ts/blob/v0.3.0/src/blockchain/client.ts). Amounts are in the asset's smallest units. The fee budget is always in wei. Check that `applicationId` fits in `uint64` and that `amount` and `maxFee` each fit in `uint256` before approving tokens or encrypting a transfer.
 
 For a deposit alone, send an empty payload. The app credits the sender without executing a transfer. For ERC-20 deposits, both the platform and the app must allow the token. This example assumes a fresh allowance and approves exactly the deposit amount.
 
@@ -278,6 +278,17 @@ async function submitted(
   return { requestId: ids[0], transactionReceipt: receipt };
 }
 
+function requireUint(value: bigint, bits: 64 | 256, label: string) {
+  if (typeof value !== "bigint" || value < 0n || value >= (1n << BigInt(bits))) {
+    throw new RangeError(`${label} must fit in uint${bits}`);
+  }
+}
+
+function requireRequestFields(applicationId: bigint, maxFee: bigint) {
+  requireUint(applicationId, 64, "applicationId");
+  requireUint(maxFee, 256, "maxFee");
+}
+
 function requireNonzeroAddress(value: string, label: string) {
   if (!isHexString(value, 20) || !isAddress(value) || value === ETH_TOKEN) {
     throw new Error(`Expected a nonzero hex address for ${label}`);
@@ -288,6 +299,10 @@ export async function deposit(
   client: VelaClient, applicationId: bigint, tokenAddress: string,
   amount: bigint, maxFee: bigint,
 ) {
+  requireRequestFields(applicationId, maxFee);
+  requireUint(amount, 256, "amount");
+  if (tokenAddress === ETH_TOKEN) requireUint(amount + maxFee, 256, "amount + maxFee");
+
   async function submit() {
     const tx = await client.submitRequest(
       PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
@@ -330,7 +345,7 @@ export async function deposit(
 
 Use `submitRequest` to keep the transaction hash while waiting for a receipt. The ethers contract decodes the receipt logs. Match the processor, application and sender before reading the request ID. If you call `deposit` or `privateTransfer` directly, resuming a `ReceiptInterrupted` returns the submission. The [payment example](#waiting-for-completion) also waits for app completion.
 
-For ETH the SDK sends `amount + maxFee` as the transaction value. For ERC-20 it sends only `maxFee` in ETH and the processor pulls the approved tokens with `transferFrom`.
+For ETH deposits the SDK sends `amount + maxFee` as the transaction value, so the sum must also fit in `uint256`. For ERC-20 it sends only `maxFee` in ETH and the processor pulls the approved tokens with `transferFrom`.
 
 ### Encrypt and Submit
 
@@ -344,6 +359,7 @@ async function prepareTransfer(
 ) {
   requireNonzeroAddress(recipient, "recipient");
   if (tokenAddress !== ETH_TOKEN) requireNonzeroAddress(tokenAddress, "token");
+  requireUint(amount, 256, "amount");
   if (invoiceId !== undefined && stringToBytes(invoiceId).length > 100) {
     throw new Error("invoice_id exceeds 100 UTF-8 bytes");
   }
@@ -373,6 +389,7 @@ export async function privateTransfer(
   client: VelaClient, applicationId: bigint, recipient: string,
   tokenAddress: string, amount: bigint, maxFee: bigint, invoiceId?: string,
 ) {
+  requireRequestFields(applicationId, maxFee);
   const encrypted = await prepareTransfer(client, recipient, tokenAddress, amount, invoiceId);
   return submitTransfer(client, applicationId, encrypted, maxFee);
 }
