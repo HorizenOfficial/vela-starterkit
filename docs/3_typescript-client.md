@@ -16,7 +16,7 @@ npm install @horizen/vela-common-ts@0.2.0 ethers@6
 
 The browser examples use the npm package `@horizen/vela-common-ts` at 0.2.0 and its peer dependency `ethers` v6. The Vela contracts have their own version number (v0.3.0 in this guide).
 
-For a browser app built with a bundler, merge these options into your TypeScript 5 `tsconfig.json`.
+Use TypeScript 5.7 or later to type-check the SDK declarations. They use generic typed arrays such as `Uint8Array<ArrayBuffer>`. For a browser app built with a bundler, merge these options into `tsconfig.json`.
 
 ```json
 {
@@ -877,34 +877,29 @@ if (pending > 0n) {
 
 ## Low-Level Encryption / Decryption
 
-For cases where you need direct control over encryption (e.g., encrypting a deanonymization report, or working outside the `VelaClient`):
+This standalone example uses two temporary key pairs to show what each party needs. The sender uses the recipient's public key to encrypt the message. The recipient uses the sender's public key to decrypt it. Each party keeps its own private key.
 
 ```typescript
 import {
+  generateKeyPair,
   encrypt,
   decrypt,
-  encryptWithAES,
-  decryptWithAES,
-  importPublicKeyFromHex,
   stringToBytes,
   bytesToString,
 } from "@horizen/vela-common-ts";
 
-// Encrypt a message for a known public key (ECDH + AES-256-GCM)
-const receiverPubKey = await importPublicKeyFromHex("04abcdef...");
-const myKeyPair = await client.getSignerKeyPair();
+const sender = await generateKeyPair();
+const recipient = await generateKeyPair();
 
 const ciphertext = await encrypt(
-  myKeyPair.privateKey,
-  receiverPubKey,
+  sender.privateKey,
+  recipient.publicKey,
   stringToBytes("hello world")
 );
-// ciphertext = [12-byte nonce || AES-GCM ciphertext + auth tag]
 
-// Decrypt a received message
 const plaintext = await decrypt(
-  myKeyPair.privateKey,
-  senderPublicKey,
+  recipient.privateKey,
+  sender.publicKey,
   ciphertext
 );
 console.log(bytesToString(plaintext)); // "hello world"
@@ -918,12 +913,15 @@ The encryption scheme:
 
 This format is compatible with the Go implementation in the Executor — messages encrypted in TypeScript can be decrypted by the TEE, and vice versa.
 
-Lower-level AES functions are also available for direct use:
+If you already have an AES-256-GCM `CryptoKey` with both `encrypt` and `decrypt` usages, you can use the AES helpers directly.
 
 ```typescript
-// Encrypt/decrypt with a raw AES-256-GCM CryptoKey
-const encrypted = await encryptWithAES(aesKey, plainBytes);
-const decrypted = await decryptWithAES(aesKey, encrypted);
+import { encryptWithAES, decryptWithAES } from "@horizen/vela-common-ts";
+
+export async function roundTrip(aesKey: CryptoKey, plainBytes: Uint8Array) {
+  const encrypted = await encryptWithAES(aesKey, plainBytes);
+  return decryptWithAES(aesKey, encrypted);
+}
 ```
 
 ---
@@ -958,9 +956,9 @@ import {
 | `getTeePublicKey()` | Get the TEE's P-521 public key from the contract |
 | `getSignerKeyPair()` | Derive the user's P-521 key pair from their wallet |
 | `getRequestCompletedEvent(requestId, fromBlock, toBlock)` | Query for PROCESS/DEANONYMIZATION/ASSOCIATEKEY/TRUSTPROCESS completion (returns `RequestResult`, whose `status` is `0n` on success) |
-| `getDeployRequestCompletedEvent(applicationId?, requestId?, fromBlock, toBlock)` | Query for DEPLOYAPP completion |
+| `getDeployRequestCompletedEvent(applicationId, requestId, fromBlock, toBlock)` | Query for DEPLOYAPP completion. Supply at least one of `applicationId` and `requestId`. Pass `undefined` for any unused argument. |
 | `getCurrentUserEvents(fromBlock, toBlock, applicationId, requestId, eventSubType, filter, stopAtFirst)` | Decrypt per-user `UserEvent`s and filter their payloads. Pass a `bytes32` hex string or `undefined` for `eventSubType`. |
-| `getAppEvents(fromBlock, toBlock, applicationId, requestId?, eventSubType?)` | Get plaintext application-level `AppEvent`s. Pass a `bytes32` hex string or `undefined` for `eventSubType`. |
+| `getAppEvents(fromBlock, toBlock, applicationId, requestId, eventSubType)` | Get plaintext application-level `AppEvent`s. Pass all five arguments. Use `undefined` for each unused filter and a `bytes32` hex string to filter by subtype. |
 | `decryptAndFilterEvents(events, filter, stopAtFirst)` | Decrypt and filter raw contract events |
 | `getPendingClaims(tokenAddress, payee)` | Check pending withdrawal balance per token for an address |
 | `claim(tokenAddress, payee)` | Execute pull-payment claim of pending balance |
@@ -995,7 +993,7 @@ For the additional contract value `TRUSTPROCESS` and the local `ErrorCode` enum,
 
 | Export | Description |
 |--------|-------------|
-| `createSubgraphClient(endpoint, timeoutMs)` | Create a subgraph client instance |
+| `createSubgraphClient(endpoint, timeoutMs?)` | Create a subgraph client instance |
 | `fetchAndDecryptUserEvents(client, teePubKey, privKey, appId, requestId, subType, limit, filter?)` | Fetch and decrypt events with pagination (`requestId` may be `undefined`; `subType` is a bytes32 hex or `string[]`) |
 | `userEventSortKey(event)` | Compute sort key for pagination cursor |
 | `MockSubgraphClient` | Mock implementation for testing |
