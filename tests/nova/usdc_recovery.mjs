@@ -234,6 +234,7 @@ async function main() {
     function launch(status, overrides = {}) {
       const args = ["--experimental-global-webcrypto", "restart_payment.mjs"];
       if (status === 2) args.push("control");
+      if (status === 76) args.push("checkpoint");
       const result = spawnSync(process.execPath, args, {
         input: JSON.stringify({ ...intent, ...overrides },
           (_, value) => typeof value === "bigint" ? value.toString() : value),
@@ -253,13 +254,29 @@ async function main() {
 
     async function refuse(reason, overrides = {}, fixture = hashes) {
       stage = "restart guard: " + reason;
-      await writeFile("control.json", JSON.stringify(fixture), { mode: 0o600 });
+      const contents = typeof fixture === "string" ? fixture : JSON.stringify(fixture);
+      if (fixture !== null) await writeFile("control.json", contents, { mode: 0o600 });
       assert.equal(launch(2, overrides), reason);
-      assert.deepEqual(JSON.parse(await readFile("control.json", "utf8")), fixture);
+      if (fixture !== null) assert.equal(await readFile("control.json", "utf8"), contents);
+      else assert.ok(!existsSync("control.json"));
       assert.deepEqual(await readHashes(), hashes);
       assert.equal(await rpc.getTransactionCount(sender, "pending"), baseline.nonce + costs.length);
       console.log("Refused", reason);
     }
+
+    // An empty journal with a saved intent is not the same as a fresh payment.
+    await refuse("missing journal", {}, null);
+    await refuse("invalid journal", {}, "[");
+    await writeFile("control.json", "[]");
+    stage = "exit after saving intent";
+    launch(76);
+    const savedIntent = await readFile("control.hash", "utf8");
+    assert.match(savedIntent, /^0x[0-9a-f]{64}$/i);
+    await refuse("approval outcome unknown");
+    await refuse("changed intent", { recipient: sender });
+    assert.equal(await readFile("control.hash", "utf8"), savedIntent);
+    assert.equal(await token.allowance(sender, processor), 0n);
+    assert.equal(await rpc.getBalance(sender), baseline.balance);
 
     for (const phase of ["approval", "deposit", "transfer"]) {
       stage = phase + " client exit";

@@ -12,7 +12,10 @@ import { deposit, payWithTestUsdc, privateTransfer, waitForSuccess } from "./pay
 const intent = JSON.parse(readFileSync(0, "utf8"));
 const { processor, auth, sender, recipient, usdc, nonce, invoice } = intent;
 const [app, amount, payment, budget] = [intent.app, intent.deposit, intent.payment, intent.budget].map(BigInt);
-const journal = process.argv[2] === "control" ? "control.json" : "payment.json";
+const checkpointOnly = process.argv[2] === "checkpoint";
+const control = checkpointOnly || process.argv[2] === "control";
+const journal = control ? "control.json" : "payment.json";
+const intentFile = control ? "control.hash" : "intent.hash";
 const abi = new Interface([
   "function approve(address,uint256)",
   "function submitRequest(uint8,uint64,uint8,bytes,address,uint256,uint256)",
@@ -24,6 +27,16 @@ function requireMatch(condition, reason) {
   if (!condition) {
     writeFileSync(1, reason);
     process.exit(2);
+  }
+}
+
+function readJournal() {
+  try {
+    return JSON.parse(readFileSync(journal, "utf8"));
+  } catch (error) {
+    if (error instanceof SyntaxError) requireMatch(false, "invalid journal");
+    if (error.code === "ENOENT") requireMatch(false, "missing journal");
+    throw error;
   }
 }
 
@@ -60,7 +73,7 @@ async function main() {
   const signer = await rpc.getSigner(sender);
   assert.equal(await signer.getAddress(), sender);
   const client = new VelaClient(signer, false, auth, processor);
-  const hashes = JSON.parse(readFileSync(journal, "utf8"));
+  const hashes = readJournal();
   requireMatch(Array.isArray(hashes) && hashes.length <= 3 &&
     hashes.every(h => isHexString(h, 32)) && new Set(hashes).size === hashes.length, "invalid journal");
   const [approval, funding, transfer] = await Promise.all(hashes.map(recover));
@@ -73,9 +86,17 @@ async function main() {
   ]));
   if (!hashes.length) {
     await checkNonce();
-    writeFileSync("intent.hash", fingerprint, { flag: "wx", mode: 0o600 });
+    try {
+      writeFileSync(intentFile, fingerprint, { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      // An unchanged nonce cannot prove that a previous send never reached the node.
+      requireMatch(readFileSync(intentFile, "utf8") === fingerprint, "changed intent");
+      requireMatch(false, "approval outcome unknown");
+    }
+    if (checkpointOnly) process.exit(76);
   } else {
-    requireMatch(readFileSync("intent.hash", "utf8") === fingerprint, "changed intent");
+    requireMatch(readFileSync(intentFile, "utf8") === fingerprint, "changed intent");
   }
 
   function stopAfterBroadcast(tx) {

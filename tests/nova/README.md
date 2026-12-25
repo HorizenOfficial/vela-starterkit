@@ -83,13 +83,13 @@ The submit and recovery stages have separate limits of 60 and 180 seconds. A tim
 
 ## Check delayed and rejected requests
 
-Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/c0010704f691174ce147b82ff4d572b7a481aad7/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode and the USDC recovery modes require Node.
+Use `--confirmations` with the [TypeScript guide containing `waitForSuccess`](https://github.com/HorizenOfficial/vela-starterkit/blob/22f55746197d5c4dd7cb964b89ee58cba63c0655/docs/3_typescript-client.md). The arguments are the Markdown file and the local TypeScript package directory. The runner compiles the payment examples with strict type checking. It sends the resulting module, two browser bundles and the verified payment WASM to a disposable Node container. No host directory is mounted. Only this mode and the USDC recovery modes require Node.
 
 With Node.js, npm and the Nova artifacts available, prepare the dependencies once. These commands use the guide from the linked revision.
 
 ```sh
 mkdir -p ../nova-guide
-git show c0010704f691174ce147b82ff4d572b7a481aad7:docs/3_typescript-client.md > ../nova-guide/guide.md
+git show 22f55746197d5c4dd7cb964b89ee58cba63c0655:docs/3_typescript-client.md > ../nova-guide/guide.md
 npm install --prefix ../nova-guide --ignore-scripts typescript@5.9.3 @types/node@22.7.5 @horizen/vela-common-ts@0.2.0 ethers@6.18.0
 docker pull node:20-slim
 python tests/nova/run.py ../nova-artifacts --vela-version v0.4.0 \
@@ -197,6 +197,8 @@ The observer keeps Anvil and the Vela services running. The payment client exits
 | All three after the fee refund | Return the same IDs without another transaction. |
 
 The observer verifies the original transactions independently. Alice starts with 1.234567 private USDC after the deposit and sends 0.654321 to Bob. The final balances must be 0.580246 and 0.654321 USDC. The test checks the invoice, custody, allowance, nonce, fees, refund and gas. Negative cases use a separate journal to check for stale or duplicate hashes, a missing receipt, a mismatched token, nonce or app, and a changed recipient, amount or invoice. These cases must all stop without another transaction.
+
+The test also stops a separate client after it saves the intent but before it obtains an approval hash. On restart, even an unchanged sender nonce leaves the approval outcome uncertain. The client stops for reconciliation and preserves the fingerprint. Missing or truncated journals and a changed recipient must also stop the client without another transaction.
 
 Recovery across processes is implemented by this test harness using the guide's payment helpers. The in-memory `resume()` callback is never serialized. The test assumes a trusted local filesystem, one sender and one writer. An unknown transaction or a stale journal must stop recovery before another send. The scenario covers client restarts while the chain and journal remain available.
 
