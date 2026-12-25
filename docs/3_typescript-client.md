@@ -229,22 +229,94 @@ For a deposit alone, send an empty payload. The app credits the sender without e
 import {
   ETH_TOKEN, PROTOCOL_VERSION, RequestType, stringToBytes, type VelaClient,
 } from "@horizen/vela-common-ts";
-import { parseUnits, toQuantity } from "ethers";
+import { Contract, isError, isHexString, parseUnits, toQuantity } from "ethers";
+
+type Transaction = Awaited<ReturnType<VelaClient["submitRequest"]>>;
+type Submission = Awaited<ReturnType<VelaClient["submitRequestAndWaitForRequestId"]>>;
+type PaymentStage = "deposit" | "transfer";
+
+export class ReceiptInterrupted<T> extends Error {
+  constructor(
+    readonly stage: "approval" | PaymentStage,
+    readonly hash: string,
+    cause: unknown,
+    readonly resume: () => Promise<T>,
+  ) {
+    super(`Could not confirm ${stage} transaction ${hash}`, { cause });
+  }
+}
+
+async function mined(
+  tx: Transaction, stage: "approval" | PaymentStage, resume: () => Promise<Submission>,
+) {
+  let receipt;
+  try {
+    receipt = await tx.wait();
+  } catch (cause) {
+    if (isError(cause, "CALL_EXCEPTION") || isError(cause, "TRANSACTION_REPLACED")) throw cause;
+    throw new ReceiptInterrupted(stage, tx.hash, cause, resume);
+  }
+  if (!receipt) throw new ReceiptInterrupted(stage, tx.hash, new Error("No receipt yet"), resume);
+  if (receipt.hash !== tx.hash || receipt.status !== 1) {
+    throw new Error(`Expected a successful receipt for ${tx.hash}`);
+  }
+  return receipt;
+}
+
+async function submitted(
+  tx: Transaction, stage: PaymentStage, applicationId: bigint,
+): Promise<Submission> {
+  const receipt = await mined(tx, stage, () => submitted(tx, stage, applicationId));
+  const ids = receipt.logs.flatMap(log =>
+    log.address === tx.to && "eventName" in log && log.eventName === "RequestSubmitted" &&
+    log.args.applicationId === applicationId && log.args.sender === tx.from
+      ? [log.args.requestId] : [],
+  );
+  if (ids.length !== 1 || !isHexString(ids[0], 32)) {
+    throw new Error(`Expected one matching RequestSubmitted in ${tx.hash}`);
+  }
+  return { requestId: ids[0], transactionReceipt: receipt };
+}
 
 export async function deposit(
   client: VelaClient, applicationId: bigint, tokenAddress: string,
   amount: bigint, maxFee: bigint,
 ) {
-  if (tokenAddress !== ETH_TOKEN) {
-    const approval = await client.approveToken(tokenAddress, amount);
-    await approval.wait();
+  async function submit() {
+    const tx = await client.submitRequest(
+      PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
+      new Uint8Array(0), tokenAddress, amount, maxFee,
+    );
+    return submitted(tx, "deposit", applicationId);
   }
-  return client.submitRequestAndWaitForRequestId(
-    PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
-    new Uint8Array(0), tokenAddress, amount, maxFee,
-  );
+  if (tokenAddress === ETH_TOKEN) return submit();
+
+  const approval = await client.approveToken(tokenAddress, amount);
+  const token = new Contract(tokenAddress, [
+    "function approve(address spender, uint256 amount) returns (bool)",
+    "function allowance(address owner, address spender) view returns (uint256)",
+  ], approval.provider);
+  const [spender] = token.interface.decodeFunctionData("approve", approval.data);
+  let funding: Promise<Submission> | undefined;
+
+  async function afterApproval(): Promise<Submission> {
+    if (funding) return funding;
+    await mined(approval, "approval", afterApproval);
+    let allowance: bigint;
+    try {
+      allowance = await token.allowance(approval.from, spender);
+    } catch (cause) {
+      throw new ReceiptInterrupted("approval", approval.hash, cause, afterApproval);
+    }
+    if (allowance < amount) throw new Error(`Insufficient allowance after ${approval.hash}`);
+    // Share one submission across concurrent resumes, even if the send fails.
+    return funding ??= submit();
+  }
+  return afterApproval();
 }
 ```
+
+Use `submitRequest` to keep the transaction hash while waiting for a receipt. The ethers contract decodes the receipt logs. Match the processor, application and sender before reading the request ID. If you call `deposit` or `privateTransfer` directly, resuming a `ReceiptInterrupted` returns the submission. The [payment example](#waiting-for-completion) also waits for app completion.
 
 For ETH the SDK sends `amount + maxFee` as the transaction value. For ERC-20 it sends only `maxFee` in ETH and the processor pulls the approved tokens with `transferFrom`.
 
@@ -269,10 +341,11 @@ export async function privateTransfer(
     },
   });
   const encrypted = await client.encryptForTee(stringToBytes(payload));
-  return client.submitRequestAndWaitForRequestId(
+  const tx = await client.submitRequest(
     PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
     encrypted, ETH_TOKEN, 0n, maxFee,
   );
+  return submitted(tx, "transfer", applicationId);
 }
 ```
 
@@ -308,8 +381,6 @@ A request ID confirms submission. Wait for status `0n` on the matching `RequestC
 Both SDK methods take the **upper** block bound first (`undefined` for the latest block) and the **lower** bound second (the submission block). The helper makes up to 60 checks, two seconds apart. If polling times out or the event lookup throws, keep the receipt. Check the cause of any lookup error before calling the helper again with the same arguments. This resumes polling without submitting a second transaction.
 
 ```typescript
-type Submission = Awaited<ReturnType<VelaClient["submitRequestAndWaitForRequestId"]>>;
-
 export class ConfirmationInterrupted extends Error {
   constructor(readonly receipt: Submission, cause: unknown) {
     super(`Could not check request ${receipt.requestId}`, { cause });
@@ -354,7 +425,6 @@ export async function waitForSuccess(
 For example, deposit 1.234567 USDC and pay 0.654321 USDC using a six-decimal test token. With initially empty accounts, the sender ends up with 0.580246 private USDC and the recipient with 0.654321.
 
 ```typescript
-type PaymentStage = "deposit" | "transfer";
 type ResumePayment = () => ReturnType<typeof waitForSuccess>;
 
 export class PaymentInterrupted extends ConfirmationInterrupted {
@@ -381,56 +451,68 @@ export async function payWithTestUsdc(
   client: VelaClient, applicationId: bigint, recipient: string,
   usdcAddress: string, maxFee: bigint,
 ) {
-  const funding = await deposit(
-    client, applicationId, usdcAddress, parseUnits("1.234567", 6), maxFee,
-  );
-  let payment: Promise<Submission> | undefined;
+  let payment: ReturnType<ResumePayment> | undefined;
 
-  async function confirm(stage: PaymentStage, receipt: Submission) {
+  async function track(stage: PaymentStage, pending: Promise<Submission>): ReturnType<ResumePayment> {
+    let receipt: Submission;
     try {
-      return await waitForSuccess(client, receipt);
+      receipt = await pending;
+    } catch (error) {
+      if (!(error instanceof ReceiptInterrupted)) throw error;
+      throw new ReceiptInterrupted(error.stage, error.hash, error.cause,
+        () => track(stage, error.resume()));
+    }
+    return confirm(stage, receipt);
+  }
+
+  async function confirm(stage: PaymentStage, receipt: Submission): ReturnType<ResumePayment> {
+    const resume = () => confirm(stage, receipt);
+    let result;
+    try {
+      result = await waitForSuccess(client, receipt);
     } catch (error) {
       if (error instanceof ConfirmationTimeout) {
-        throw new PaymentTimeout(receipt, stage, finish);
+        throw new PaymentTimeout(receipt, stage, resume);
       }
       if (error instanceof ConfirmationInterrupted) {
-        throw new PaymentInterrupted(error, stage, finish);
+        throw new PaymentInterrupted(error, stage, resume);
       }
       throw error;
     }
+    if (stage === "transfer") return result;
+    // Two callers can observe the same successful deposit. Submit only once.
+    return payment ??= track("transfer", privateTransfer(
+      client, applicationId, recipient, usdcAddress, parseUnits("0.654321", 6),
+      maxFee, "INV-2025-001",
+    ));
   }
 
-  async function finish(): ReturnType<typeof waitForSuccess> {
-    if (!payment) {
-      await confirm("deposit", funding);
-      // Share the submission even if two callers resume the same deposit.
-      payment ??= privateTransfer(
-        client, applicationId, recipient, usdcAddress, parseUnits("0.654321", 6),
-        maxFee, "INV-2025-001",
-      );
-    }
-    return confirm("transfer", await payment);
-  }
-
-  return finish();
+  return track("deposit", deposit(
+    client, applicationId, usdcAddress, parseUnits("1.234567", 6), maxFee,
+  ));
 }
 ```
 
-Calling `payWithTestUsdc` again starts a new payment. Keep the error and use its `resume()` function if confirmation stops after submission.
+Calling `payWithTestUsdc` again starts a new payment. Keep the most recent error and use its `resume()` function to continue the original payment.
 
-- `PaymentTimeout` means the polling window ended without a matching event.
-- `PaymentInterrupted` means the event lookup threw an error. Inspect `error.cause` before deciding whether to resume. For a lost connection, reconnect to the original network and account first.
+- `ReceiptInterrupted` retains the stage and transaction hash. It can occur while waiting for the approval, deposit or transfer receipt or reading the allowance. Resume waits for the same transaction. After approval, the example checks the current allowance before depositing.
+- `PaymentTimeout` means the polling window ended without a matching completion event.
+- `PaymentInterrupted` means the event lookup threw an error. Both completion errors retain the stage and request receipt. Once a transfer has been submitted, resuming its confirmation only checks the original request.
 
-Both errors retain the current stage and receipt. Resuming a deposit waits for the original request before submitting the transfer. Resuming a transfer only checks its original ID. A confirmed rejection or an error during submission propagates separately. If submission failed without a receipt, check the transaction before trying again.
+Inspect the cause before resuming. Reconnect to the same chain and account first. A reverted or replaced transaction, a missing or ambiguous request ID, or a confirmed rejection requires separate handling. If the send itself fails before returning a hash, reconcile the wallet history before making another payment.
 
-This caller allows one more polling window after a timeout. It passes an interrupted lookup back to the UI so the user can resume when the connection is restored.
+This caller allows one more polling window after a timeout. It passes interrupted lookups back to the UI.
 
 ```typescript
-import { payWithTestUsdc, PaymentTimeout, PaymentInterrupted } from "./payments.js";
+import { payWithTestUsdc, PaymentTimeout, PaymentInterrupted, ReceiptInterrupted } from "./payments.js";
 
 const result = await payWithTestUsdc(
   client, applicationId, recipient, usdcAddress, maxFee,
 ).catch((error: unknown) => {
+  if (error instanceof ReceiptInterrupted) {
+    console.error("Check transaction", error.stage, error.hash, error.cause);
+    throw error;
+  }
   if (error instanceof PaymentInterrupted) {
     console.error("Confirmation interrupted", error.stage, error.receipt.requestId, error.cause);
     throw error;
@@ -635,7 +717,12 @@ Deploys go through a dedicated endpoint (`submitDeployRequest`) — not `submitR
 import { PROTOCOL_VERSION } from "@horizen/vela-common-ts";
 import { waitForSuccess } from "./payments.js";
 
-const wasmBytes = await fetch("/payment_app.wasm").then(r => r.arrayBuffer());
+const response = await fetch("/payment_app.wasm");
+if (!response.ok) throw new Error(`WASM download failed (HTTP ${response.status})`);
+const wasmBytes = await response.arrayBuffer();
+if (!wasmBytes.byteLength || !WebAssembly.validate(wasmBytes)) {
+  throw new Error("Expected a valid WASM module");
+}
 const wasmSha256 = new Uint8Array(
   await crypto.subtle.digest("SHA-256", wasmBytes)
 );
