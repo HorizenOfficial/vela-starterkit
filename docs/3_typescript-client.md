@@ -312,6 +312,7 @@ export async function deposit(
   }
   if (tokenAddress === ETH_TOKEN) return submit();
   requireNonzeroAddress(tokenAddress, "token");
+  if (amount === 0n) throw new RangeError("ERC-20 deposit amount must be positive");
 
   const approval = await client.approveToken(tokenAddress, amount);
   const token = new Contract(tokenAddress, [
@@ -345,7 +346,7 @@ export async function deposit(
 
 Use `submitRequest` to keep the transaction hash while waiting for a receipt. The ethers contract decodes the receipt logs. Match the processor, application and sender before reading the request ID. If you call `deposit` or `privateTransfer` directly, resuming a `ReceiptInterrupted` returns the submission. The [payment example](#waiting-for-completion) also waits for app completion.
 
-For ETH deposits the SDK sends `amount + maxFee` as the transaction value, so the sum must also fit in `uint256`. For ERC-20 it sends only `maxFee` in ETH and the processor pulls the approved tokens with `transferFrom`.
+For ETH deposits the SDK sends `amount + maxFee` as the transaction value, so the sum must also fit in `uint256`. For ERC-20 it sends only `maxFee` in ETH and the processor pulls the approved tokens with `transferFrom`. The processor rejects zero ERC-20 deposits, so check that the amount is positive before calling `approveToken`.
 
 ### Encrypt and Submit
 
