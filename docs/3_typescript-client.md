@@ -229,7 +229,7 @@ For a deposit alone, send an empty payload. The app credits the sender without e
 import {
   ETH_TOKEN, PROTOCOL_VERSION, RequestType, stringToBytes, type VelaClient,
 } from "@horizen/vela-common-ts";
-import { Contract, isError, isHexString, parseUnits, toQuantity } from "ethers";
+import { Contract, isAddress, isError, isHexString, parseUnits, toQuantity } from "ethers";
 
 type Transaction = Awaited<ReturnType<VelaClient["submitRequest"]>>;
 type Submission = Awaited<ReturnType<VelaClient["submitRequestAndWaitForRequestId"]>>;
@@ -278,6 +278,12 @@ async function submitted(
   return { requestId: ids[0], transactionReceipt: receipt };
 }
 
+function requireNonzeroAddress(value: string, label: string) {
+  if (!isHexString(value, 20) || !isAddress(value) || value === ETH_TOKEN) {
+    throw new Error(`Expected a nonzero hex address for ${label}`);
+  }
+}
+
 export async function deposit(
   client: VelaClient, applicationId: bigint, tokenAddress: string,
   amount: bigint, maxFee: bigint,
@@ -290,6 +296,7 @@ export async function deposit(
     return submitted(tx, "deposit", applicationId);
   }
   if (tokenAddress === ETH_TOKEN) return submit();
+  requireNonzeroAddress(tokenAddress, "token");
 
   const approval = await client.approveToken(tokenAddress, amount);
   const token = new Contract(tokenAddress, [
@@ -299,8 +306,15 @@ export async function deposit(
   const [spender] = token.interface.decodeFunctionData("approve", approval.data);
   let funding: Promise<Submission> | undefined;
 
-  async function afterApproval(): Promise<Submission> {
-    if (funding) return funding;
+  function afterApproval(): Promise<Submission> {
+    // Share the receipt and allowance checks before either caller can spend the allowance.
+    return funding ??= checkApproval().catch(error => {
+      if (error instanceof ReceiptInterrupted) funding = undefined;
+      throw error;
+    }).then(submit);
+  }
+
+  async function checkApproval() {
     await mined(approval, "approval", afterApproval);
     let allowance: bigint;
     try {
@@ -309,8 +323,6 @@ export async function deposit(
       throw new ReceiptInterrupted("approval", approval.hash, cause, afterApproval);
     }
     if (allowance < amount) throw new Error(`Insufficient allowance after ${approval.hash}`);
-    // Share one submission across concurrent resumes, even if the send fails.
-    return funding ??= submit();
   }
   return afterApproval();
 }
@@ -324,13 +336,17 @@ For ETH the SDK sends `amount + maxFee` as the transaction value. For ERC-20 it 
 
 Wait for the deposit to [complete successfully](#waiting-for-completion) before spending it. If the sender already has enough private funds, skip the deposit. Both users must have registered their keys in this app.
 
-Put the asset address and amount **inside** the transfer instruction. `toQuantity` converts the bigint into a hexadecimal string for Nova's JSON format. Pass `ETH_TOKEN` and `0n` outside the encrypted payload for both ETH and ERC-20 transfers. Only the fee budget is sent, and no new token approval is needed.
+Put the asset address and amount **inside** the transfer instruction. `toQuantity` converts the bigint into a hexadecimal string for Nova's JSON format. Pass `ETH_TOKEN` and `0n` outside the encrypted payload for both ETH and ERC-20 transfers. Only the fee budget is sent, and no new token approval is needed. Nova accepts up to 100 UTF-8 bytes for `invoice_id`. Check its encoded size before encrypting.
 
 ```typescript
-export async function privateTransfer(
-  client: VelaClient, applicationId: bigint, recipient: string,
-  tokenAddress: string, amount: bigint, maxFee: bigint, invoiceId?: string,
+async function prepareTransfer(
+  client: VelaClient, recipient: string, tokenAddress: string, amount: bigint, invoiceId?: string,
 ) {
+  requireNonzeroAddress(recipient, "recipient");
+  if (tokenAddress !== ETH_TOKEN) requireNonzeroAddress(tokenAddress, "token");
+  if (invoiceId !== undefined && stringToBytes(invoiceId).length > 100) {
+    throw new Error("invoice_id exceeds 100 UTF-8 bytes");
+  }
   const payload = JSON.stringify({
     type: "transfer",
     transfer: {
@@ -340,12 +356,25 @@ export async function privateTransfer(
       invoice_id: invoiceId,
     },
   });
-  const encrypted = await client.encryptForTee(stringToBytes(payload));
+  return client.encryptForTee(stringToBytes(payload));
+}
+
+async function submitTransfer(
+  client: VelaClient, applicationId: bigint, encrypted: Uint8Array, maxFee: bigint,
+) {
   const tx = await client.submitRequest(
     PROTOCOL_VERSION, applicationId, RequestType.PROCESS,
     encrypted, ETH_TOKEN, 0n, maxFee,
   );
   return submitted(tx, "transfer", applicationId);
+}
+
+export async function privateTransfer(
+  client: VelaClient, applicationId: bigint, recipient: string,
+  tokenAddress: string, amount: bigint, maxFee: bigint, invoiceId?: string,
+) {
+  const encrypted = await prepareTransfer(client, recipient, tokenAddress, amount, invoiceId);
+  return submitTransfer(client, applicationId, encrypted, maxFee);
 }
 ```
 
@@ -422,7 +451,7 @@ export async function waitForSuccess(
 }
 ```
 
-For example, deposit 1.234567 USDC and pay 0.654321 USDC using a six-decimal test token. With initially empty accounts, the sender ends up with 0.580246 private USDC and the recipient with 0.654321.
+For example, deposit 1.234567 USDC and pay 0.654321 USDC using a six-decimal test token. Verify the token contract and the registered recipient on your chain first. The example checks both address formats and rejects the zero address before approving tokens. With initially empty accounts, the sender ends up with 0.580246 private USDC and the recipient with 0.654321.
 
 ```typescript
 type ResumePayment = () => ReturnType<typeof waitForSuccess>;
@@ -447,11 +476,34 @@ export class PaymentTimeout extends ConfirmationTimeout {
   }
 }
 
+export class TransferPreparationInterrupted extends Error {
+  readonly stage = "transfer";
+  constructor(
+    readonly receipt: Submission,
+    cause: unknown,
+    readonly resume: ResumePayment,
+  ) {
+    super(`Could not prepare transfer after deposit ${receipt.requestId}`, { cause });
+  }
+}
+
 export async function payWithTestUsdc(
   client: VelaClient, applicationId: bigint, recipient: string,
   usdcAddress: string, maxFee: bigint,
 ) {
+  requireNonzeroAddress(usdcAddress, "USDC");
+  requireNonzeroAddress(recipient, "recipient");
   let payment: ReturnType<ResumePayment> | undefined;
+
+  function startTransfer(receipt: Submission): ReturnType<ResumePayment> {
+    // Only preparation is safe to retry. Keep the shared promise once submission starts.
+    return payment ??= prepareTransfer(
+      client, recipient, usdcAddress, parseUnits("0.654321", 6), "INV-2025-001",
+    ).catch(cause => {
+      payment = undefined;
+      throw new TransferPreparationInterrupted(receipt, cause, () => startTransfer(receipt));
+    }).then(encrypted => track("transfer", submitTransfer(client, applicationId, encrypted, maxFee)));
+  }
 
   async function track(stage: PaymentStage, pending: Promise<Submission>): ReturnType<ResumePayment> {
     let receipt: Submission;
@@ -480,11 +532,7 @@ export async function payWithTestUsdc(
       throw error;
     }
     if (stage === "transfer") return result;
-    // Two callers can observe the same successful deposit. Submit only once.
-    return payment ??= track("transfer", privateTransfer(
-      client, applicationId, recipient, usdcAddress, parseUnits("0.654321", 6),
-      maxFee, "INV-2025-001",
-    ));
+    return startTransfer(receipt);
   }
 
   return track("deposit", deposit(
@@ -496,21 +544,28 @@ export async function payWithTestUsdc(
 Calling `payWithTestUsdc` again starts a new payment. Keep the most recent error and use its `resume()` function to continue the original payment.
 
 - `ReceiptInterrupted` retains the stage and transaction hash. It can occur while waiting for the approval, deposit or transfer receipt or reading the allowance. Resume waits for the same transaction. After approval, the example checks the current allowance before depositing.
+- `TransferPreparationInterrupted` retains the confirmed deposit receipt. For example, reading the TEE public key can fail before the transfer is sent. Once connectivity returns, resume prepares the transfer again and submits it once. It skips approval and deposit.
 - `PaymentTimeout` means the polling window ended without a matching completion event.
 - `PaymentInterrupted` means the event lookup threw an error. Both completion errors retain the stage and request receipt. Once a transfer has been submitted, resuming its confirmation only checks the original request.
 
 Inspect the cause before resuming. Reconnect to the same chain and account first. A reverted or replaced transaction, a missing or ambiguous request ID, or a confirmed rejection requires separate handling. If the send itself fails before returning a hash, reconcile the wallet history before making another payment.
 
-This caller allows one more polling window after a timeout. It passes interrupted lookups back to the UI.
+This caller allows one more polling window after a timeout. It passes interrupted lookups and transfer preparation failures back to the UI.
 
 ```typescript
-import { payWithTestUsdc, PaymentTimeout, PaymentInterrupted, ReceiptInterrupted } from "./payments.js";
+import {
+  payWithTestUsdc, PaymentTimeout, PaymentInterrupted, ReceiptInterrupted, TransferPreparationInterrupted,
+} from "./payments.js";
 
 const result = await payWithTestUsdc(
   client, applicationId, recipient, usdcAddress, maxFee,
 ).catch((error: unknown) => {
   if (error instanceof ReceiptInterrupted) {
     console.error("Check transaction", error.stage, error.hash, error.cause);
+    throw error;
+  }
+  if (error instanceof TransferPreparationInterrupted) {
+    console.error("Transfer not sent after deposit", error.receipt.requestId, error.cause);
     throw error;
   }
   if (error instanceof PaymentInterrupted) {
